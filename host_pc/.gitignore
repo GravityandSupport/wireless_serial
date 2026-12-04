@@ -1,0 +1,6 @@
+!*.py
+!requirements.txt
+!README.md
+!.gitignore
+__pycache__/
+.venv/

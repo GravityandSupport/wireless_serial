@@ -11,7 +11,7 @@
 #include "esp_log.h"
 #include "wifi_station.h"
 
-#define UDP_SEND_INTERVAL_MS 1000
+#define UDP_SEND_INTERVAL_MS 10
 
 static const char *TAG = "udp_sender";
 static _lock_t sender_lock;
