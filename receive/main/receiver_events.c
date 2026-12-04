@@ -1,0 +1,186 @@
+#include "receiver_events.h"
+#include <string.h>
+#include <stdio.h>
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "host/ble_hs.h"
+#include "receiver_send.h"
+#include "receiver_udp.h"
+#include "system_state.h"
+
+#define BLE_WRITE_WAIT_MS 1000
+
+static const char *TAG = "receiver_events";
+static EventGroupHandle_t event_group;
+static EventBits_t handled_events;
+
+/* 超时不取消 GATT 请求，静态上下文须保留至迟到回调完成。
+ * 仅事件任务使用；上次完成前不允许复用，避免不同消息互相覆盖。
+ */
+static receiver_ble_send_context_t send_context;
+
+static bool send_ble_value(const char *name, uint16_t handle, const char *value)
+{
+    int rc = receiver_ble_send(handle, value, (uint16_t)strlen(value), &send_context);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "%s write request failed; rc=%d", name, rc);
+        return false;
+    }
+
+    rc = receiver_ble_send_wait(&send_context, BLE_WRITE_WAIT_MS);
+    if (rc == BLE_HS_ETIMEOUT) {
+        ESP_LOGW(TAG, "%s write wait timed out after %d ms", name, BLE_WRITE_WAIT_MS);
+        return false;
+    }
+
+    if (rc != 0) {
+        ESP_LOGW(TAG, "%s write wait failed; rc=%d", name, rc);
+        return false;
+    }
+    
+    if (send_context.status != 0) {
+        ESP_LOGW(TAG, "%s write failed; status=%d", name, send_context.status);
+        return false;
+    }
+    ESP_LOGI(TAG, "%s write succeeded", name);
+    return true;
+}
+
+static void handle_ble_ready(void)
+{
+    char ssid[WIFI_SSID_MAX + 1];
+    char pass[WIFI_PASSWORD_MAX + 1];
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    bool ready = state->ble_host_ready && state->ble_connected && state->ble_gatt_ready;
+    uint16_t connection = state->ble_conn_handle;
+    ble_addr_t address = state->ble_mac;
+    uint16_t ssid_handle = state->ble_wifi_ssid_handle;
+    uint16_t pass_handle = state->ble_wifi_password_handle;
+    memcpy(ssid, state->ssid, sizeof(ssid));
+    memcpy(pass, state->pass, sizeof(pass));
+    system_state_unlock();
+    if (!ready) {
+        ESP_LOGW(TAG, "Wi-Fi configuration skipped; BLE is no longer ready");
+        return;
+    }
+
+    if (send_ble_value("SSID", ssid_handle, ssid)) {
+        send_ble_value("Password", pass_handle, pass);
+    }
+}
+
+static void handle_send_local_endpoint(void)
+{
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    bool ready = state->ble_host_ready && state->ble_connected && state->ble_gatt_ready;
+    uint16_t connection = state->ble_conn_handle;
+    ble_addr_t address = state->ble_mac;
+    uint16_t ipv4_handle = state->ble_ipv4_handle;
+    uint16_t port_handle = state->ble_port_handle;
+    uint16_t local_port = state->local_port;
+    system_state_unlock();
+    if (!ready || ipv4_handle == 0 || port_handle == 0) {
+        ESP_LOGW(TAG, "Local endpoint write skipped; BLE is not ready");
+        return;
+    }
+    if (local_port == 0) {
+        ESP_LOGW(TAG, "Local endpoint write skipped; local port is not configured");
+        return;
+    }
+
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    esp_netif_ip_info_t ip_info;
+    if (netif == NULL || !esp_netif_is_netif_up(netif)) {
+        ESP_LOGW(TAG, "Local endpoint write skipped; AP interface is not up");
+        return;
+    }
+    esp_err_t err = esp_netif_get_ip_info(netif, &ip_info);
+    if (err != ESP_OK || ip_info.ip.addr == 0) {
+        ESP_LOGW(TAG, "Local endpoint write skipped; AP IPv4 unavailable; rc=%d", err);
+        return;
+    }
+    char ipv4[16];
+    char port[6];
+    snprintf(ipv4, sizeof(ipv4), IPSTR, IP2STR(&ip_info.ip));
+    snprintf(port, sizeof(port), "%u", (unsigned)local_port);
+    if (!send_ble_value("IPv4", ipv4_handle, ipv4)) {
+        return;
+    }
+
+    if (!send_ble_value("Port", port_handle, port)) {
+        return;
+    }
+}
+
+// ======================================================================
+
+static void handle_start_udp(void)
+{
+    system_state_lock();
+    uint16_t port = system_state_get()->local_port;
+    system_state_unlock();
+    esp_err_t rc = receiver_udp_start(port != 0 ? port : RECEIVER_UDP_DEFAULT_PORT);
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start UDP receiver; rc=%s", esp_err_to_name(rc));
+    }
+}
+
+/* 新业务在此注册，不需要修改事件任务的等待和分发逻辑。 */
+static const struct {
+    EventBits_t event;
+    void (*handler)(void);
+} event_handlers[] = {
+    /* 同时收到启动和端点下发事件时，先绑定 UDP 端口再下发。 */
+    {RECEIVER_EVENT_START_UDP, handle_start_udp},
+    {RECEIVER_EVENT_BLE_READY, handle_ble_ready},
+    {RECEIVER_EVENT_SEND_LOCAL_ENDPOINT, handle_send_local_endpoint},
+};
+
+static void receiver_event_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        EventBits_t events = xEventGroupWaitBits(event_group, handled_events,
+                                                pdTRUE, pdFALSE, portMAX_DELAY);
+        for (size_t i = 0; i < sizeof(event_handlers) / sizeof(event_handlers[0]); ++i) {
+            if ((events & event_handlers[i].event) != 0) {
+                event_handlers[i].handler();
+            }
+        }
+    }
+}
+
+esp_err_t receiver_events_init(void)
+{
+    if (event_group != NULL) {
+        return ESP_OK;
+    }
+    for (size_t i = 0; i < sizeof(event_handlers) / sizeof(event_handlers[0]); ++i) {
+        handled_events |= event_handlers[i].event;
+    }
+    event_group = xEventGroupCreate();
+    if (event_group == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreate(receiver_event_task, "receiver_events", 4096, NULL, 5, NULL) != pdPASS) {
+        vEventGroupDelete(event_group);
+        event_group = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+esp_err_t receiver_events_post(EventBits_t events)
+{
+    if (event_group == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (events == 0 || (events & ~handled_events) != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xEventGroupSetBits(event_group, events);
+    return ESP_OK;
+}
