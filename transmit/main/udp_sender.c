@@ -32,6 +32,9 @@ static void udp_send_task(void *arg)
     }
     uint32_t sequence = 0;
     bool waiting_for_wifi = false;
+        struct sockaddr_in destination = target;
+
+    vTaskDelay(pdMS_TO_TICKS(5000));
 
     for (;;) {
         receiver_wifi_status_t wifi_status;
@@ -45,24 +48,18 @@ static void udp_send_task(void *arg)
         }
         waiting_for_wifi = false;
 
-        _lock_acquire(&sender_lock);
-        struct sockaddr_in destination = target;
-        _lock_release(&sender_lock);
-        char target_ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &destination.sin_addr, target_ip, sizeof(target_ip));
         char message[128];
         int length = snprintf(message, sizeof(message), "Hello from C UDP sender #%" PRIu32"\n",
                               ++sequence);
         ssize_t sent = sendto(sock, message, (size_t)length, 0,
                               (struct sockaddr *)&destination, sizeof(destination));
         if (sent < 0) {
-            ESP_LOGW(TAG, "sendto %s:%u failed; errno=%d", target_ip,
-                     (unsigned)ntohs(destination.sin_port), errno);
-            vTaskDelay(pdMS_TO_TICKS(UDP_SEND_INTERVAL_MS));
+            // ESP_LOGW(TAG, "sendto %s:%u failed; errno=%d", target_ip,
+            //          (unsigned)ntohs(destination.sin_port), errno);
             continue;
         }
-        ESP_LOGI(TAG, "Sent to %s:%u: %s", target_ip,
-                 (unsigned)ntohs(destination.sin_port), message);
+        // ESP_LOGI(TAG, "Sent to %s:%u: %s", target_ip,
+        //          (unsigned)ntohs(destination.sin_port), message);
 
         vTaskDelay(pdMS_TO_TICKS(UDP_SEND_INTERVAL_MS));
     }

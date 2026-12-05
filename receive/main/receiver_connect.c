@@ -126,6 +126,15 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
             ESP_LOGI(TAG, "All six characteristics discovered");
         } else {
             ESP_LOGW(TAG, "Some characteristics not found; status=%d", status);
+            /* 特征不完整时主动断开；先释放状态锁，避免协议栈操作与状态回调发生锁冲突。 */
+            system_state_unlock();
+            int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (rc != 0) {
+                ESP_LOGW(TAG, "Failed to terminate incomplete BLE connection; rc=%d", rc);
+            }
+            /* 这里只提交断开请求，实际链路状态由 DISCONNECT 回调更新。 */
+            finish_request(status, (uint32_t)(uintptr_t)arg);
+            return 0;
         }
     }
     system_state_unlock();

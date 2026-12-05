@@ -126,10 +126,7 @@ static void save_sender(const receiver_sender_t *sender)
                  sender->address.val[1], sender->address.val[0],
                  sender->address.type, sender->rssi);
 
-        /* 新增和更新都已成功存储；解锁后上报，避免 USB 操作占用系统状态锁。
-         * 显式序列化 addr：地址类型 1 字节 + val[0..5]（NimBLE 顺序），不发送结构体填充。
-         * 上报子功能码为 02；数据长度 07 由统一发送接口填写。
-         */
+        /* 显式序列化 addr：地址类型 1 字节 + val[0..5]（NimBLE 顺序），不发送结构体填充。*/
         uint8_t address[1 + sizeof(sender->address.val)];
         address[0] = sender->address.type;
         memcpy(address + 1, sender->address.val, sizeof(sender->address.val));

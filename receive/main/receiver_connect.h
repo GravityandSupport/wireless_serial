@@ -20,7 +20,8 @@ void receiver_connect_init(void);
  * 再发送密码，必要时协商 MTU。下发结果记录日志，不代表已获得 Wi-Fi IP。
  * ble_connect_status 表示连接/发现结果，不表示 Wi-Fi 配置下发结果。
  * 找不到服务/特征将状态记录为 ENOENT，清除 GATT 句柄并禁止写入，
- * 保留已建立的链路；ble_connected 与 ble_gatt_ready 分别表示链路和业务就绪。
+ * 特征不完整时主动请求断开，链路状态由 DISCONNECT 回调更新；其他发现失败保留链路。
+ * ble_connected 与 ble_gatt_ready 分别表示链路和业务就绪。
  */
 int receiver_connect_device(const ble_addr_t *address);
 
