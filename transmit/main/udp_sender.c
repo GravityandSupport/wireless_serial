@@ -51,7 +51,7 @@ static void udp_send_task(void *arg)
         char target_ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &destination.sin_addr, target_ip, sizeof(target_ip));
         char message[128];
-        int length = snprintf(message, sizeof(message), "Hello from C UDP sender #%" PRIu32,
+        int length = snprintf(message, sizeof(message), "Hello from C UDP sender #%" PRIu32"\n",
                               ++sequence);
         ssize_t sent = sendto(sock, message, (size_t)length, 0,
                               (struct sockaddr *)&destination, sizeof(destination));

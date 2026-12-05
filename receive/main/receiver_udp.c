@@ -10,15 +10,18 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "system_state.h"
+#include "tinyusb.h"
+#include "tusb_cdc_acm.h"
 
 static const char *TAG = "receiver_udp";
-#define UDP_RECEIVE_TASK_STACK_SIZE 8192
+#define UDP_RECEIVE_TASK_STACK_SIZE 4096
+#define UDP_CDC_SEND_TIMEOUT_MS 20 /* 整个 UDP 报文的入队及 flush 共用此等待预算。 */
 
 static _lock_t api_lock;
 static int active_socket = -1;
 static uint16_t active_port;
 /* 本模块只创建一个接收任务，大缓冲区放在静态 RAM，避免占用任务栈。 */
-static char receive_buffer[RECEIVER_UDP_BUFFER_SIZE];
+static uint8_t receive_buffer[RECEIVER_UDP_BUFFER_SIZE];
 
 static void udp_receive_task(void *arg)
 {
@@ -55,11 +58,51 @@ static void udp_receive_task(void *arg)
             ESP_LOGE(TAG, "recvfrom failed; errno=%d", error);
             break;
         }
-        char peer_ip[INET_ADDRSTRLEN];
-        const char *ip = inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
-        ESP_LOGI(TAG, "Received %d bytes from %s:%u: %.*s", (int)length,
-                 ip != NULL ? ip : "unknown", (unsigned)ntohs(peer.sin_port),
-                 (int)length, receive_buffer);
+        if (length == 0) {
+            continue;
+        }
+        size_t total = (size_t)length;
+        size_t offset = 0;
+        TickType_t start = xTaskGetTickCount();
+        TickType_t timeout_ticks = pdMS_TO_TICKS(UDP_CDC_SEND_TIMEOUT_MS);
+        if (timeout_ticks == 0) {
+            timeout_ticks = 1;
+        }
+        esp_err_t rc = ESP_OK;
+        for (;;) {
+            if (!tud_ready()) {
+                rc = ESP_ERR_INVALID_STATE;
+                break;
+            }
+            /* 使用整包总超时，不能因每次部分入队而重新计时；无符号差值兼容 tick 回绕。 */
+            if ((TickType_t)(xTaskGetTickCount() - start) >= timeout_ticks) {
+                rc = ESP_ERR_TIMEOUT;
+                break;
+            }
+            if (offset < total) {
+                offset += tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0,
+                                                     receive_buffer + offset, total - offset);
+            }
+            /* 非阻塞推动队列发送，共用上面的超时；队列满时也必须 flush 才可能继续入队。 */
+            rc = tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
+            if (rc != ESP_OK && rc != ESP_ERR_NOT_FINISHED) {
+                break;
+            }
+            if (offset == total && rc == ESP_OK) {
+                break;
+            }
+            vTaskDelay(1); /* 让 USB 任务继续发送，避免队列满时忙等占用 CPU。 */
+        }
+        if (rc != ESP_OK) {
+            /* 已入队的前缀仍可能送达 PC；只丢弃未入队尾部，不重发整包以免数据重复。 */
+            ESP_LOGW(TAG, "CDC forward incomplete; rc=%s queued=%u dropped=%u",
+                     esp_err_to_name(rc), (unsigned)offset, (unsigned)(total - offset));
+        }
+        // char peer_ip[INET_ADDRSTRLEN];
+        // const char *ip = inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof(peer_ip));
+        // ESP_LOGI(TAG, "Received %d bytes from %s:%u: %.*s", (int)length,
+        //          ip != NULL ? ip : "unknown", (unsigned)ntohs(peer.sin_port),
+        //          (int)length, receive_buffer);
     }
 
     _lock_acquire(&api_lock);
