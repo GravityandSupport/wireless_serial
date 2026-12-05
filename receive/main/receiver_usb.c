@@ -119,15 +119,26 @@ static void hid_receive_task(void *arg)
                     }
                     break;
                 }
-                case RECEIVER_HID_SUB_BLE_CONNECT: /* PC 下发待连接的 BLE 地址。 */
-                    if (data_length == 0) {
-                        ESP_LOGW(TAG, "BLE connection command has no address");
+                case RECEIVER_HID_SUB_BLE_CONNECT: { /* PC 下发待连接的 BLE 地址。 */
+                    if (data_length != 7) {
+                        ESP_LOGW(TAG, "BLE connection command requires 7 address bytes; received=%u",
+                                 (unsigned)data_length);
                         break;
                     }
-                    /* TODO: 地址编码确定后，在此解析 data、更新 await_ble_mac 并投递连接事件。 */
+                    /* 首字节为地址类型，后六字节保持传入顺序；写完并解锁后再投递事件。 */
+                    system_state_lock();
+                    system_state_t *state = system_state_get();
+                    state->await_ble_mac.type = data[0];
+                    memcpy(state->await_ble_mac.val, data + 1, sizeof(state->await_ble_mac.val));
+                    system_state_unlock();
+                    esp_err_t rc = receiver_events_post(RECEIVER_EVENT_CONNECT_BLE);
+                    if (rc != ESP_OK) {
+                        ESP_LOGW(TAG, "BLE connection event post failed; rc=%s", esp_err_to_name(rc));
+                    }
                     ESP_LOGI(TAG, "HID command: connect BLE; address bytes=%u", (unsigned)data_length);
                     ESP_LOG_BUFFER_HEXDUMP(TAG, data, data_length, ESP_LOG_INFO);
                     break;
+                }
                 default:
                     ESP_LOGW(TAG, "Unknown HID sub-function; function=0x%04X sub=0x%02X",
                              (unsigned)function_code, (unsigned)sub_function_code);

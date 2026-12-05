@@ -13,8 +13,10 @@ HID_MAX_DATA_SIZE = HID_REPORT_SIZE - HID_HEADER_SIZE
 
 # 主功能码：BLE 扫描、连接及结果上报，与 receiver_usb.h 保持一致。
 HID_FUNC_BLE = 0x2001
-HID_SUB_BLE_SCAN = 0x01  # PC 请求扫描；设备回复单字节状态或设备地址数据。
-HID_SUB_BLE_CONNECT = 0x02  # PC 下发地址；设备回复 00 成功 / 01 失败。
+HID_SUB_BLE_SCAN = 0x01  # PC 请求扫描；设备回复单字节扫描状态。
+HID_SUB_BLE_DEVICE_FOUND = 0x02  # 设备向 PC 上报发现设备的 addr。
+HID_SUB_BLE_CONNECT = 0x02  # PC 下发待连接地址；按通讯方向与设备上报区分。
+HID_SUB_BLE_CONNECT_RESULT = 0x03  # 设备回复单字节连接结果：00 成功 / 01 失败。
 
 # 主功能码：设备向 PC 上报 Wi-Fi AP 状态及接入设备信息。
 HID_FUNC_WIFI = 0x2002
@@ -22,12 +24,12 @@ HID_SUB_WIFI_AP_STARTED = 0x01  # AP 启动成功，无数据内容。
 HID_SUB_WIFI_DEVICE_CONNECTED = 0x02  # 新设备接入 Wi-Fi，数据为 MAC 地址。
 
 HELP = """命令：
-  ble_scan                       启动一次蓝牙扫描
-  ble_connect AA:BB:CC:DD:EE:FF  按输入顺序发送原始十六进制地址字节
-  help                           显示帮助
-  quit / exit                    退出
-地址也支持 AABBCCDDEEFF 或 AA BB CC DD EE FF。
-地址编码尚未约定：不反转字节，不自动附加 BLE 地址类型。
+  ble_scan                              启动一次蓝牙扫描
+  ble_connect TT:AA:BB:CC:DD:EE:FF      按输入顺序发送原始十六进制地址字节
+              TTAABBCCDDEEFF            TT表示地址类型(公开/隐藏)
+              TT AA BB CC DD EE FF
+  help                                  显示帮助
+  quit / exit                           退出
 """
 
 
@@ -76,12 +78,13 @@ def handle_received_report(report):
             if len(data) == 1:
                 statuses = {0: "扫描启动成功", 1: "扫描完成", 2: "重复启动，当前正在扫描", 3: "扫描启动失败"}
                 message = statuses.get(data[0], f"未知扫描状态：0x{data[0]:02X}")
-            elif data:
-                # 扫描结果格式尚未明确，完整显示字节，避免误当作 NimBLE 地址结构。
-                message = f"扫描设备数据（原始字节，地址格式待明确）：{data.hex(' ')}"
             else:
-                message = "扫描回复无效：缺少状态或设备数据"
-        elif sub_function_code == HID_SUB_BLE_CONNECT:
+                message = f"扫描回复无效，期望 1 字节状态：{data.hex(' ')}"
+        elif sub_function_code == HID_SUB_BLE_DEVICE_FOUND:
+            # 02 在接收方向只表示发现设备，不能再按连接结果解释。
+            message = (f"扫描设备数据（addr 原始字节）：{data.hex(' ')}"
+                       if data else "扫描设备上报无效：缺少 addr 数据")
+        elif sub_function_code == HID_SUB_BLE_CONNECT_RESULT:
             if len(data) == 1:
                 message = {0: "蓝牙连接成功", 1: "蓝牙连接失败"}.get(data[0], f"未知连接状态：0x{data[0]:02X}")
             else:

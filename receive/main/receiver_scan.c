@@ -125,6 +125,21 @@ static void save_sender(const receiver_sender_t *sender)
                  sender->address.val[3], sender->address.val[2],
                  sender->address.val[1], sender->address.val[0],
                  sender->address.type, sender->rssi);
+
+        /* 新增和更新都已成功存储；解锁后上报，避免 USB 操作占用系统状态锁。
+         * 显式序列化 addr：地址类型 1 字节 + val[0..5]（NimBLE 顺序），不发送结构体填充。
+         * 上报子功能码为 02；数据长度 07 由统一发送接口填写。
+         */
+        uint8_t address[1 + sizeof(sender->address.val)];
+        address[0] = sender->address.type;
+        memcpy(address + 1, sender->address.val, sizeof(sender->address.val));
+        esp_err_t rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                            RECEIVER_HID_SUB_BLE_DEVICE_FOUND,
+                                            address, sizeof(address));
+        if (rc != ESP_OK) {
+            /* HID 提交失败不回滚已保存的扫描结果。 */
+            ESP_LOGW(TAG, "Stored sender HID report failed; rc=%s", esp_err_to_name(rc));
+        }
     }
 }
 
@@ -221,10 +236,6 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg)
         system_state_lock();
         system_state_get()->scan_running = false;
         size_t count = system_state_get()->sender_count;
-        ble_addr_t first_address = {0};
-        if (count > 0) {
-            first_address = system_state_get()->senders[0].address;
-        }
         system_state_unlock();
         ESP_LOGI(TAG, "Scan completed; reason=%d senders=%u",
                  event->disc_complete.reason, (unsigned)count);
@@ -233,13 +244,6 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg)
                                                  RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
         if (send_rc != ESP_OK) {
             ESP_LOGW(TAG, "Scan completion reply failed; rc=%s", esp_err_to_name(send_rc));
-        }
-        /* 调试阶段：正常结束且有结果时，连接第一台设备并下发 AP 配置。 */
-        if (event->disc_complete.reason == 0 && count > 0) {
-            int rc = receiver_connect_device(&first_address);
-            if (rc != 0) {
-                ESP_LOGW(TAG, "Debug connection request failed; rc=%d", rc);
-            }
         }
         break;
     }

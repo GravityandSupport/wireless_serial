@@ -9,12 +9,16 @@
 
 /* 主功能码：BLE 扫描、指定地址连接及其结果上报。 */
 #define RECEIVER_HID_FUNC_BLE 0x2001
-/* PC→设备：启动一次扫描，无数据；设备→PC：扫描状态或发现设备的地址。
- * 单字节状态：00 启动成功，01 扫描完成，02 重复启动，03 启动失败；地址格式待明确。
+/* PC→设备：启动一次扫描，无数据；设备→PC：单字节扫描状态。
+ * 状态：00 启动成功，01 扫描完成，02 重复启动，03 启动失败。
  */
 #define RECEIVER_HID_SUB_BLE_SCAN 0x01
-/* PC→设备：发送待连接的 BLE 地址（编码待明确）；设备→PC：00 连接成功，01 连接失败。 */
+/* 设备→PC：发现设备，上报 addr；当前数据为地址类型 1 字节 + NimBLE 顺序 MAC 6 字节。 */
+#define RECEIVER_HID_SUB_BLE_DEVICE_FOUND 0x02
+/* PC→设备：发送待连接的 BLE 地址；与设备上报的 02 通过通讯方向区分。 */
 #define RECEIVER_HID_SUB_BLE_CONNECT 0x02
+/* 设备→PC：单字节连接结果，00 连接成功，01 连接失败。 */
+#define RECEIVER_HID_SUB_BLE_CONNECT_RESULT 0x03
 
 /* 主功能码：设备→PC 上报 Wi-Fi AP 状态及接入设备信息。 */
 #define RECEIVER_HID_FUNC_WIFI 0x2002
