@@ -1,0 +1,33 @@
+# 项目记忆
+
+## 代码编写偏好
+
+- 关键代码必须写清晰的中文注释，说明意图、约束和边界；功能码等协议宏逐项注明用途、方向及数据含义。
+- 设计接口及公共逻辑时考虑复用性，使用语义明确的命名、共享常量和适当的公共接口，避免重复实现。
+- 复用设计遵循当前需求，避免过度抽象；本项目命令分支仍按用户要求集中在任务函数内。
+
+## 自定义 USB HID 通讯协议
+
+- 用户要求持续记录并扩充设备与 PC 的自定义 HID 协议。
+- 协议表及待明确事项以 `docs/usb_hid_protocol.md` 为准；变更相关代码时同步维护。
+- 帧结构：`AA 55` + 2 字节大端功能码 + 1 字节子功能码 + 1 字节数据长度 + 数据。
+  按用户报文示例，长度仅计算数据内容；原文字描述的歧义已记录在协议表中。
+- 当前固定 64 字节 HID 报告，无 Report ID，最多 58 字节数据，尾部补零。
+- `0x2001/0x01` 用于 BLE 扫描及状态/结果，`0x2001/0x02` 用于指定 BLE 地址连接，
+  `0x2002/0x01` 用于 AP 启动成功，`0x2002/0x02` 用于 Wi-Fi 设备连接及 MAC 上报。
+- BLE/Wi-Fi 地址编码尚未确定，扫描结果原例 `AA 55 20 01 01 02 N xx` 有歧义；
+  后续实现业务解析前需明确，不要擅自固定地址格式或新增字段。
+- 用户最新要求 HID 发送接口放在 `receive/main/receiver_usb.c`：
+  `esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code, uint8_t *data, uint8_t data_length)`，
+  声明在对应头文件。`ESP_OK` 只表示已提交 USB 协议栈。
+- 主功能码和子功能码统一在 `receiver_usb.h` 中用宏定义，按“主功能码 + 其所属子功能码”
+  连续分组排列；收发代码使用这些宏。
+- USB HID 接收使用 `receiver_usb.c` 中的 `hid_receive_data` 环形缓冲，数量由
+  `HID_RECEIVE_DATA_COUNT` 定义（当前 6）；写入前检查 `use`，满时丢弃新报告。
+  回调复制后通过任务通知唤醒 `hid_receive_task`；任务校验帧后按主功能码、子功能码
+  嵌套 switch 分发。用户要求命令逻辑集中在任务分支内，暂不拆成多个处理函数。
+- PC 端 `host_pc/hid_sender.py` 为交互式 HID 工具，无周期测试发送。命令为
+  `ble_scan`、`ble_connect <十六进制原始地址字节>`、`help`、`quit/exit`。
+  收发复用 `build_report`、`send_hid`、`parse_report`，接收分支集中在
+  `handle_received_report`；HID 读写统一在主线程，后台线程仅负责控制台输入。
+  地址按输入顺序原样发送，不反转、不附加类型，具体 BLE 地址编码仍待明确。

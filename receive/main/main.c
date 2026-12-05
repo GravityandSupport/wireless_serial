@@ -62,11 +62,7 @@ static void on_sync(void)
     system_state_get()->ble_host_ready = true;
     system_state_unlock();
     ESP_LOGI(TAG, "BLE host synchronized");
-    /* 调试阶段：每次主机同步后扫描一次。 */
-    rc = ble_scan_once(5000);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "Debug scan request failed; rc=%d", rc);
-    }
+    /* 同步后等待 PC 的 HID 扫描命令，不再自动扫描。 */
 }
 
 static void host_task(void *param)
@@ -79,7 +75,6 @@ static void host_task(void *param)
 
 void app_main(void)
 {
-    ESP_ERROR_CHECK(receiver_usb_init());
     /* NVS 用于协议栈底层存储；发送设备列表本身只保存在 RAM 中。 */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -89,6 +84,8 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
     ESP_ERROR_CHECK(system_state_init());
     ESP_ERROR_CHECK(receiver_events_init());
+    /* HID 任务会访问系统状态及事件组，必须在二者初始化成功后启用 USB。 */
+    ESP_ERROR_CHECK(receiver_usb_init());
     /* 调试阶段：BLE 扫描/连接之前先启动 AP，使用与下发给发送端相同的配置。
      * TODO: 正式流程移到专门的消息处理入口，由消息触发 AP 广播。
      * Wi-Fi 启动可能阻塞，必须释放系统状态锁后调用。

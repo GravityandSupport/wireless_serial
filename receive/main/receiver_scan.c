@@ -5,6 +5,7 @@
 #include "nimble/nimble_port.h"
 #include "host/ble_hs.h"
 #include "receiver_connect.h"
+#include "receiver_usb.h"
 
 static const char *TAG = "receiver_scan";
 static const ble_uuid128_t service_uuid = BLE_UUID128_INIT(
@@ -47,7 +48,7 @@ int ble_scan_once(uint32_t duration_ms)
         system_state_unlock();
         return BLE_HS_ENOTSYNCED;
     }
-    if (state->scan_running || state->ble_connecting) {
+    if (state->scan_running || state->ble_connecting || state->ble_connected) {
         system_state_unlock();
         return BLE_HS_EBUSY;
     }
@@ -200,6 +201,13 @@ static void start_scan(struct ble_npl_event *event)
         system_state_unlock();
         ESP_LOGW(TAG, "Scan start failed; rc=%d; waiting for manual request", rc);
     }
+    /* ble_scan_once 成功只表示入队；以地址推断和 ble_gap_disc 的实际结果回复 PC。 */
+    uint8_t status = rc == 0 ? RECEIVER_HID_SCAN_STARTED : RECEIVER_HID_SCAN_FAILED;
+    esp_err_t send_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                             RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+    if (send_rc != ESP_OK) {
+        ESP_LOGW(TAG, "Scan start reply failed; rc=%s", esp_err_to_name(send_rc));
+    }
 }
 
 static int scan_gap_event(struct ble_gap_event *event, void *arg)
@@ -220,6 +228,12 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg)
         system_state_unlock();
         ESP_LOGI(TAG, "Scan completed; reason=%d senders=%u",
                  event->disc_complete.reason, (unsigned)count);
+        uint8_t status = RECEIVER_HID_SCAN_COMPLETED;
+        esp_err_t send_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                                 RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+        if (send_rc != ESP_OK) {
+            ESP_LOGW(TAG, "Scan completion reply failed; rc=%s", esp_err_to_name(send_rc));
+        }
         /* 调试阶段：正常结束且有结果时，连接第一台设备并下发 AP 配置。 */
         if (event->disc_complete.reason == 0 && count > 0) {
             int rc = receiver_connect_device(&first_address);

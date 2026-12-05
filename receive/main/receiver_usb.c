@@ -1,17 +1,154 @@
 #include "receiver_usb.h"
+#include <string.h>
+#include <sys/lock.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
+#include "receiver_events.h"
+#include "system_state.h"
 
 static const char *TAG = "receiver_usb";
-#define HID_REPORT_SIZE 64
+#define HID_RECEIVE_DATA_COUNT 6
+
+typedef struct hid_receive_data_context {
+    uint8_t data[RECEIVER_HID_REPORT_SIZE]; /* 本次接收到的数据。 */
+    uint8_t length; /* 实际收到的字节数，不能使用补零后的容量判断帧完整性。 */
+    uint8_t use; /* 0：空闲；1：存有尚未取走的数据；由 hid_receive_lock 保护。 */
+} hid_receive_data_context;
+
+static hid_receive_data_context hid_receive_data[HID_RECEIVE_DATA_COUNT];
+static size_t hid_write_index;
+static size_t hid_read_index;
+static portMUX_TYPE hid_receive_lock = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t hid_receive_task_handle;
+static _lock_t hid_send_lock;
+
+esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
+                               uint8_t *data, uint8_t data_length)
+{
+    if (data_length > RECEIVER_HID_MAX_DATA_SIZE || (data_length != 0 && data == NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t report[RECEIVER_HID_REPORT_SIZE] = {
+        0xAA, 0x55, (uint8_t)(function_code >> 8), (uint8_t)function_code,
+        sub_function_code, data_length,
+    };
+    if (data_length != 0) {
+        memcpy(report + RECEIVER_HID_HEADER_SIZE, data, data_length);
+    }
+
+    _lock_acquire(&hid_send_lock);
+    esp_err_t rc;
+    if (!tud_hid_ready()) {
+        rc = ESP_ERR_INVALID_STATE;
+    } else {
+        rc = tud_hid_report(0, report, sizeof(report)) ? ESP_OK : ESP_FAIL;
+    }
+    _lock_release(&hid_send_lock);
+    return rc;
+}
+
+static void hid_receive_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        for (;;) {
+            uint8_t report[RECEIVER_HID_REPORT_SIZE];
+            uint8_t length;
+            portENTER_CRITICAL(&hid_receive_lock);
+            hid_receive_data_context *entry = &hid_receive_data[hid_read_index];
+            if (entry->use == 0) {
+                portEXIT_CRITICAL(&hid_receive_lock);
+                break;
+            }
+            length = entry->length;
+            memcpy(report, entry->data, length);
+            /* 先复制到任务本地，再释放槽位，后续处理不占用临界区。 */
+            entry->use = 0;
+            hid_read_index = (hid_read_index + 1) % HID_RECEIVE_DATA_COUNT;
+            portEXIT_CRITICAL(&hid_receive_lock);
+
+            if (length < RECEIVER_HID_HEADER_SIZE || report[0] != 0xAA || report[1] != 0x55) {
+                ESP_LOGW(TAG, "Invalid HID frame header; length=%u", (unsigned)length);
+                continue;
+            }
+            uint16_t function_code = ((uint16_t)report[2] << 8) | report[3];
+            uint8_t sub_function_code = report[4];
+            uint8_t data_length = report[5];
+            const uint8_t *data = report + RECEIVER_HID_HEADER_SIZE;
+            if (data_length > length - RECEIVER_HID_HEADER_SIZE) {
+                ESP_LOGW(TAG, "Incomplete HID frame; length=%u data_length=%u",
+                         (unsigned)length, (unsigned)data_length);
+                continue;
+            }
+
+            switch (function_code) {
+            case RECEIVER_HID_FUNC_BLE:
+                switch (sub_function_code) {
+                case RECEIVER_HID_SUB_BLE_SCAN: { /* PC 请求启动一次蓝牙扫描。 */
+                    uint8_t status = RECEIVER_HID_SCAN_FAILED;
+                    if (data_length != 0) {
+                        ESP_LOGW(TAG, "BLE scan command must have no payload");
+                    } else {
+                        system_state_lock();
+                        system_state_t *state = system_state_get();
+                        if (state->scan_running) {
+                            status = RECEIVER_HID_SCAN_BUSY;
+                        } else if (state->ble_host_ready && !state->ble_connecting && !state->ble_connected) {
+                            status = RECEIVER_HID_SCAN_STARTED;
+                        }
+                        system_state_unlock();
+                        if (status == RECEIVER_HID_SCAN_STARTED) {
+                            esp_err_t rc = receiver_events_post(RECEIVER_EVENT_SCAN_BLE);
+                            if (rc == ESP_OK) {
+                                /* 最终启动结果由扫描模块异步回复，此处不提前报告成功。 */
+                                break;
+                            }
+                            status = RECEIVER_HID_SCAN_FAILED;
+                            ESP_LOGW(TAG, "Scan event post failed; rc=%s", esp_err_to_name(rc));
+                        }
+                    }
+                    esp_err_t rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                                        RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+                    if (rc != ESP_OK) {
+                        ESP_LOGW(TAG, "Scan rejection reply failed; rc=%s", esp_err_to_name(rc));
+                    }
+                    break;
+                }
+                case RECEIVER_HID_SUB_BLE_CONNECT: /* PC 下发待连接的 BLE 地址。 */
+                    if (data_length == 0) {
+                        ESP_LOGW(TAG, "BLE connection command has no address");
+                        break;
+                    }
+                    /* TODO: 地址编码确定后，在此解析 data、更新 await_ble_mac 并投递连接事件。 */
+                    ESP_LOGI(TAG, "HID command: connect BLE; address bytes=%u", (unsigned)data_length);
+                    ESP_LOG_BUFFER_HEXDUMP(TAG, data, data_length, ESP_LOG_INFO);
+                    break;
+                default:
+                    ESP_LOGW(TAG, "Unknown HID sub-function; function=0x%04X sub=0x%02X",
+                             (unsigned)function_code, (unsigned)sub_function_code);
+                    break;
+                }
+                break;
+            default:
+                /* RECEIVER_HID_FUNC_WIFI 当前仅定义设备向 PC 上报，不作为主机命令处理。 */
+                ESP_LOGW(TAG, "Unknown HID command; function=0x%04X", (unsigned)function_code);
+                break;
+            }
+        }
+    }
+}
 
 /* Vendor page 0xFF00, usage 1; 64-byte input/output, no Report ID.
  * Host HID APIs may require a leading zero ID byte before the payload.
  */
 static const uint8_t report_descriptor[] = {
     0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01,
-    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, HID_REPORT_SIZE,
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, RECEIVER_HID_REPORT_SIZE,
     0x09, 0x01, 0x81, 0x02,
     0x09, 0x02, 0x91, 0x02, 0xC0,
 };
@@ -27,7 +164,7 @@ static const uint8_t configuration_descriptor[] = {
                          0, 100),
     TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 64),
     TUD_HID_INOUT_DESCRIPTOR(2, 5, HID_ITF_PROTOCOL_NONE,
-                            sizeof(report_descriptor), 0x03, 0x83, HID_REPORT_SIZE, 10),
+                            sizeof(report_descriptor), 0x03, 0x83, RECEIVER_HID_REPORT_SIZE, 10),
 };
 
 const uint8_t *tud_hid_descriptor_report_cb(uint8_t instance)
@@ -57,9 +194,31 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
         (report_type != HID_REPORT_TYPE_OUTPUT && report_type != HID_REPORT_TYPE_INVALID)) {
         return;
     }
-    ESP_LOGI(TAG, "HID RX: %u bytes", (unsigned)bufsize);
-    if (bufsize > 0) {
-        ESP_LOG_BUFFER_HEXDUMP(TAG, buffer, bufsize, ESP_LOG_INFO);
+    if (buffer == NULL || bufsize == 0 || bufsize > RECEIVER_HID_REPORT_SIZE) {
+        ESP_LOGW(TAG, "Invalid HID report size: %u", (unsigned)bufsize);
+        return;
+    }
+    if (bufsize < 2 || buffer[0] != 0xAA || buffer[1] != 0x55) {
+        return;
+    }
+
+    bool stored = false;
+    /* TinyUSB 在任务上下文调用；与处理任务通过短临界区同步。 */
+    portENTER_CRITICAL(&hid_receive_lock);
+    TaskHandle_t task = hid_receive_task_handle;
+    hid_receive_data_context *entry = &hid_receive_data[hid_write_index];
+    if (task != NULL && entry->use == 0) {
+        memcpy(entry->data, buffer, bufsize);
+        entry->length = (uint8_t)bufsize;
+        entry->use = 1;
+        hid_write_index = (hid_write_index + 1) % HID_RECEIVE_DATA_COUNT;
+        stored = true;
+    }
+    portEXIT_CRITICAL(&hid_receive_lock);
+    if (stored) {
+        xTaskNotifyGive(task);
+    } else {
+        ESP_LOGW(TAG, "HID RX dropped: buffer full or receive task unavailable");
     }
 }
 
@@ -77,6 +236,14 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
 
 esp_err_t receiver_usb_init(void)
 {
+    /* 必须在安装 USB 驱动前创建任务，确保首个 OUT 报告也能被通知处理。 */
+    if (hid_receive_task_handle != NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xTaskCreate(hid_receive_task, "hid_receive", 4096, NULL, 5,
+                    &hid_receive_task_handle) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
     const tinyusb_config_t config = {
         .device_descriptor = NULL,
         .string_descriptor = strings,
@@ -86,12 +253,13 @@ esp_err_t receiver_usb_init(void)
     };
     esp_err_t ret = tinyusb_driver_install(&config);
     if (ret != ESP_OK) {
+        vTaskDelete(hid_receive_task_handle);
+        hid_receive_task_handle = NULL;
         return ret;
     }
     const tinyusb_config_cdcacm_t cdc = {
         .usb_dev = TINYUSB_USBDEV_0,
         .cdc_port = TINYUSB_CDC_ACM_0,
-        .rx_unread_buf_sz = 64,
         .callback_rx = cdc_rx,
     };
     ret = tusb_cdc_acm_init(&cdc);

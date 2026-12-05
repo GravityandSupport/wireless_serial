@@ -36,6 +36,8 @@ typedef struct {
     receiver_sender_t senders[RECEIVER_MAX_SENDERS];
     size_t sender_count;
 
+    ble_addr_t await_ble_mac; // 准备连接到的蓝牙地址，事件组触发后会连接到这上地址的蓝牙
+
     bool ble_connected;    /* GAP 链路已建立，不代表服务发现成功。 */
     bool ble_connecting;   /* 请求已接受，建链或服务/特征发现尚未结束。 */
     bool ble_gatt_ready;   /* 目标服务及全部六个特征发现成功，可以读写。 */

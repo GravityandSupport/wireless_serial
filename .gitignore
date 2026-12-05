@@ -1,0 +1,24 @@
+# 忽略所有文件
+*
+
+# 但不忽略目录（关键！）
+!*/
+
+# 跟踪 C/C++ 源文件和头文件
+!*.c
+!*.h
+!*.cpp
+!*.hpp
+
+# 协议记录与项目记忆
+!/AGENTS.md
+!/docs/usb_hid_protocol.md
+
+# 记录忽略规则本身及 PC HID 命令工具，继续忽略缓存和其他生成文件。
+!/.gitignore
+!/host_pc/hid_sender.py
+!/host_pc/test_hid_sender.py
+!/host_pc/README.md
+!/host_pc/requirements.txt
+
+receive/managed_components/*

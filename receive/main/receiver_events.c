@@ -5,8 +5,11 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "host/ble_hs.h"
+#include "receiver_connect.h"
+#include "receiver_scan.h"
 #include "receiver_send.h"
 #include "receiver_udp.h"
+#include "receiver_usb.h"
 #include "system_state.h"
 
 #define BLE_WRITE_WAIT_MS 1000
@@ -128,11 +131,36 @@ static void handle_start_udp(void)
     }
 }
 
+static void handle_connect_ble(void)
+{
+    system_state_lock();
+    ble_addr_t address = system_state_get()->await_ble_mac;
+    system_state_unlock();
+
+    int rc = receiver_connect_device(&address);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "BLE connection request failed; rc=%d", rc);
+    }
+}
+
+static void handle_scan_ble(void)
+{
+    int rc = ble_scan_once(5000);
+    if (rc != 0) {
+        uint8_t status = RECEIVER_HID_SCAN_FAILED;
+        esp_err_t send_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                                 RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+        ESP_LOGW(TAG, "Scan request failed; rc=%d HID reply=%s", rc, esp_err_to_name(send_rc));
+    }
+}
+
 /* 新业务在此注册，不需要修改事件任务的等待和分发逻辑。 */
 static const struct {
     EventBits_t event;
     void (*handler)(void);
 } event_handlers[] = {
+    {RECEIVER_EVENT_SCAN_BLE, handle_scan_ble},
+    {RECEIVER_EVENT_CONNECT_BLE, handle_connect_ble},
     /* 同时收到启动和端点下发事件时，先绑定 UDP 端口再下发。 */
     {RECEIVER_EVENT_START_UDP, handle_start_udp},
     {RECEIVER_EVENT_BLE_READY, handle_ble_ready},

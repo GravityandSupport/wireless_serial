@@ -1,29 +1,58 @@
-# Python HID 上位机验证
+# Python HID 上位机命令工具
 
-在工程根目录运行（建议 Python 3.10 或以上）：
+在工程根目录运行（Python 3.10 或以上）：
 
 ```powershell
 python -m pip install -r host_pc/requirements.txt
 python host_pc/hid_sender.py
 ```
 
-ESP32 烧录接收端固件后，连接原生 USB（GPIO19 D- / GPIO20 D+）。
-程序匹配 VID=0x303A、PID=0x4005、Usage Page=0xFF00、Usage=1，
-打开自定义 HID 接口，立即发送第一包，此后每 1 秒发送一次。Ctrl+C 停止。
-断开连接或写入失败时退出，重新连接后再次运行。
+连接接收端原生 USB（GPIO19 D- / GPIO20 D+）。程序默认匹配 VID=0x303A、
+PID=0x4005、Usage Page=0xFF00、Usage=1，打开后等待输入，同时接收设备上报。
+已取消每秒无限发送和 `--message` 参数。输入 `quit` / `exit` 或按 Ctrl+C 退出。
+设备断开、读取或写入失败时结束程序，重新连接后再次运行。
 
-每包是 `Hello ESP32 HID #序号` 的 UTF-8 数据，末尾补零到 64 字节。
-HIDAPI 写入时额外添加 0x00 Report ID，总共传入 65 字节；ESP32 收到的是 64 字节有效报文。
-ESP32 通过原有 UART 日志打印 `receiver_usb: HID RX: 64 bytes` 及十六进制内容。
-主机显示 TX 仅代表写入成功，实际接收请以 ESP32 日志为准。
+## 交互命令
+
+| 命令 | 含义 | 有效协议帧示例（不含 HIDAPI ID 和尾部填充） |
+| --- | --- | --- |
+| `ble_scan` | 启动一次蓝牙扫描 | `AA 55 20 01 01 00` |
+| `ble_connect 01:23:45:67:89:AB` | 发送待连接地址的原始字节 | `AA 55 20 01 02 06 01 23 45 67 89 AB` |
+| `help` | 显示帮助 | 不发送 |
+| `quit` / `exit` | 退出 | 不发送 |
+
+地址支持 `0123456789AB`、`01:23:45:67:89:AB`、`01-23-45-67-89-AB`
+和 `01 23 45 67 89 AB`。输入作为十六进制原始数据按顺序发送，不转为 ASCII，
+不反转字节，也不自动附加 BLE 地址类型。地址的线上编码仍待明确，因此暂不限定为
+六字节或七字节，仅检查原始数据为 1..58 字节。请勿直接假定与 NimBLE 结构体一致。
+
+## 接收及复用接口
+
+- `build_report(function_code, sub_function_code, data=b"")`：按协议组帧，
+  主功能码大端，补零到 64 字节，返回带零 Report ID 的 65 字节 HIDAPI 写入数据。
+- `send_hid(device, function_code, sub_function_code, data=b"")`：统一写入接口，
+  检查是否完整写入并打印 TX。完成写入不代表设备业务操作成功。
+- `parse_report(report)`：解析无 Report ID 的 Input 报告，校验帧头、实际长度和
+  数据长度；返回主功能码、子功能码、有效数据，保留数据内部的零并忽略尾部填充。
+- `handle_received_report(report)`：先按主功能码、再按子功能码分支，显示扫描状态、
+  扫描设备数据、蓝牙连接结果、AP 启动及 Wi-Fi 设备接入信息，未知功能显示原始数据。
+
+输入线程只负责等待输入和投递命令，所有 HID 读写在主线程中串行执行；读取超时为
+100 ms，输入等待期间仍能接收报告。无效输入不会发送，无效报告会丢弃并提示。
+
+设备当前的扫描、连接命令分支仍只有校验和日志，业务启动与自动回复尚未接入。
+PC 已能发送协议命令、解析收到的状态，但完成设备业务联调仍需补齐固件逻辑。
+扫描设备地址的报文示例有歧义，目前对单字节按状态解释，其余非空数据按原始字节显示；
+BLE/Wi-Fi 地址不做未经约定的格式转换。
+
+## 设备选择与验证
 
 ```powershell
 python host_pc/hid_sender.py --list
-python host_pc/hid_sender.py --message "test"
 python host_pc/hid_sender.py --vid 0x303A --pid 0x4005 --serial receiver-test
+python -m unittest discover -s host_pc -p "test_*.py" -v
 ```
 
-消息加序号后的 UTF-8 长度不能超过 64 字节。多个接收端使用相同测试序列号时，请只连接一个。
-安装的是 `hidapi` 包，代码导入名是 `hid`，不要安装另一个名为 `hid` 的包。
-
-协议参考：[HIDAPI 输出报文说明](https://libusb.info/hidapi/group__API.html)。
+多个接收端使用相同测试序列号时，请只连接一个。安装的是 `hidapi` 包，代码导入名是
+`hid`，不要安装另一个名为 `hid` 的包。测试使用模拟设备，不需要安装 hidapi 或插入 USB。
+协议完整记录见 `docs/usb_hid_protocol.md`。

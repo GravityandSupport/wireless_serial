@@ -1,6 +1,47 @@
 #pragma once
 
+#include <stdint.h>
 #include "esp_err.h"
 
-/* Call once at boot. Native USB: GPIO19 D-, GPIO20 D+. */
+#define RECEIVER_HID_REPORT_SIZE 64 /* 固定 HID 报告字节数，无 Report ID；有效帧后的字节补零。 */
+#define RECEIVER_HID_HEADER_SIZE 6  /* 帧头 2 + 主功能码 2 + 子功能码 1 + 数据长度 1。 */
+#define RECEIVER_HID_MAX_DATA_SIZE (RECEIVER_HID_REPORT_SIZE - RECEIVER_HID_HEADER_SIZE) /* 单帧最多 58 字节数据。 */
+
+/* 主功能码：BLE 扫描、指定地址连接及其结果上报。 */
+#define RECEIVER_HID_FUNC_BLE 0x2001
+/* PC→设备：启动一次扫描，无数据；设备→PC：扫描状态或发现设备的地址。
+ * 单字节状态：00 启动成功，01 扫描完成，02 重复启动，03 启动失败；地址格式待明确。
+ */
+#define RECEIVER_HID_SUB_BLE_SCAN 0x01
+/* PC→设备：发送待连接的 BLE 地址（编码待明确）；设备→PC：00 连接成功，01 连接失败。 */
+#define RECEIVER_HID_SUB_BLE_CONNECT 0x02
+
+/* 主功能码：设备→PC 上报 Wi-Fi AP 状态及接入设备信息。 */
+#define RECEIVER_HID_FUNC_WIFI 0x2002
+/* 设备→PC：AP 启动成功，数据长度为 0，无数据内容。 */
+#define RECEIVER_HID_SUB_WIFI_AP_STARTED 0x01
+/* 设备→PC：有设备成功接入 Wi-Fi，数据为该设备 MAC 地址（编码待明确）。 */
+#define RECEIVER_HID_SUB_WIFI_DEVICE_CONNECTED 0x02
+
+/* 扫描单字节回复状态；仅 ble_gap_disc 返回 0 才能上报启动成功。 */
+#define RECEIVER_HID_SCAN_STARTED 0x00   /* 扫描已实际启动。 */
+#define RECEIVER_HID_SCAN_COMPLETED 0x01 /* 扫描完成。 */
+#define RECEIVER_HID_SCAN_BUSY 0x02      /* 扫描事件已排队或正在扫描，拒绝重复启动。 */
+#define RECEIVER_HID_SCAN_FAILED 0x03    /* 状态不允许、事件投递失败或扫描启动失败。 */
+
+/* 普通任务调用，不可在 ISR 中调用；通过 USB HID 向 PC 发送协议帧。
+ * 帧格式：AA 55 功能码高字节 功能码低字节 子功能码 数据长度 数据，尾部补零。
+ * data_length 为数据内容字节数；为 0 时 data 可以为 NULL。
+ * ESP_OK 仅表示报告已提交给 USB 协议栈，不表示 PC 已收到或处理。
+ * 长度超过 58 或非零长度配 NULL 返回 ESP_ERR_INVALID_ARG；
+ * USB 未就绪/端点忙返回 ESP_ERR_INVALID_STATE；提交失败返回 ESP_FAIL。
+ * 不等待、不重试、不分包；调用方按需重试。
+ */
+esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
+                               uint8_t *data, uint8_t data_length);
+
+/* Call once at boot. Native USB: GPIO19 D-, GPIO20 D+.
+ * Creates the HID receive task before enabling USB. OUT reports are buffered
+ * in six slots and processed in order; new reports are dropped when full.
+ */
 esp_err_t receiver_usb_init(void);

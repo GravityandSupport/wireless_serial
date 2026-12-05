@@ -20,6 +20,14 @@ extern "C" {
 /* 网络初始化完成后启动 UDP 接收任务；使用 local_port，0 时默认 9999。 */
 #define RECEIVER_EVENT_START_UDP ((EventBits_t)1U << 2)
 
+/* 连接 system_state_t.await_ble_mac 指定的 BLE 设备；投递前持锁设置地址及类型。
+ * 连接条件及返回结果遵循 receiver_connect_device，处理时读取最新地址。
+ */
+#define RECEIVER_EVENT_CONNECT_BLE ((EventBits_t)1U << 3)
+
+/* HID 请求一次 5000 ms BLE 扫描；调用 ble_scan_once，实际启动结果由扫描模块上报。 */
+#define RECEIVER_EVENT_SCAN_BLE ((EventBits_t)1U << 4)
+
 /* 在 system_state_init 之后、启动事件生产者之前调用，仅用于启动初始化。
  * 创建共享事件组和处理任务，重复初始化无操作。
  */
