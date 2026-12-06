@@ -24,16 +24,24 @@ HID_CONNECT_FAILED = 0x01  # 连接请求失败。
 HID_CONNECT_MISMATCH = 0x02  # 设备不匹配，将主动断开。
 HID_CONNECT_DISCONNECTED = 0x03  # 连接已断开。
 
-# 主功能码：设备向 PC 上报 Wi-Fi AP 状态及接入设备信息。
+# 主功能码：主机配置 AP 参数，设备上报 AP 状态；相同子功能码通过方向区分。
 HID_FUNC_WIFI = 0x2002
+HID_SUB_WIFI_AP_DEFAULT = 0x01  # PC→设备：00 自动凭据，01 自定义凭据。
+HID_SUB_WIFI_SET_SSID = 0x02  # PC→设备：SSID 的 UTF-8 字节，1..32 字节。
+HID_SUB_WIFI_SET_PASS = 0x03  # PC→设备：空密码或 8..58 字节，不包含结尾 NUL。
 HID_SUB_WIFI_AP_STARTED = 0x01  # AP 启动成功，无数据内容。
 HID_SUB_WIFI_DEVICE_CONNECTED = 0x02  # 新设备接入 Wi-Fi，数据为 MAC 地址。
+HID_AP_AUTO_CREDENTIALS = 0x00  # 使用设备开机生成的 8 位 SSID 和密码。
+HID_AP_CUSTOM_CREDENTIALS = 0x01  # 使用 ble_ssid / ble_pass 设置的值。
 
 HELP = """命令：
   ble_scan                              启动一次蓝牙扫描
   ble_connect TT:AA:BB:CC:DD:EE:FF      按输入顺序发送原始十六进制地址字节
               TTAABBCCDDEEFF            TT表示地址类型(公开/隐藏)
               TT AA BB CC DD EE FF
+  ble_ap_default 0/1                     0 自动凭据；1 自定义凭据，下次 AP 事件生效
+  ble_ssid xxxx                          设置 SSID（UTF-8，1..32 字节）
+  ble_pass xxxx                          设置密码（8..58 字节）；不带参数设置为空
   help                                  显示帮助
   quit / exit                           退出
 """
@@ -141,6 +149,25 @@ def execute_command(device, line):
         send_hid(device, HID_FUNC_BLE, HID_SUB_BLE_SCAN)
     elif command == "ble_connect":
         send_hid(device, HID_FUNC_BLE, HID_SUB_BLE_CONNECT, parse_address(argument))
+    elif command == "ble_ap_default":
+        modes = {"0": HID_AP_AUTO_CREDENTIALS, "1": HID_AP_CUSTOM_CREDENTIALS}
+        if argument not in modes:
+            raise ValueError("用法：ble_ap_default 0/1")
+        send_hid(device, HID_FUNC_WIFI, HID_SUB_WIFI_AP_DEFAULT, bytes((modes[argument],)))
+    elif command in ("ble_ssid", "ble_pass"):
+        # Wi-Fi 和 HID 均按字节计长，不能按 Python 字符数校验；拒绝嵌入 NUL。
+        data = argument.encode("utf-8")
+        if b"\x00" in data:
+            raise ValueError("SSID/密码不能包含 NUL")
+        if command == "ble_ssid":
+            if not 1 <= len(data) <= 32:
+                raise ValueError("SSID 必须为 1..32 个 UTF-8 字节")
+            sub_function = HID_SUB_WIFI_SET_SSID
+        else:
+            if data and not 8 <= len(data) <= HID_MAX_DATA_SIZE:
+                raise ValueError("密码须为空或 8..58 个 UTF-8 字节（单帧限制）")
+            sub_function = HID_SUB_WIFI_SET_PASS
+        send_hid(device, HID_FUNC_WIFI, sub_function, data)
     elif command == "help" and not argument:
         print(HELP, flush=True)
     elif command in ("quit", "exit") and not argument:

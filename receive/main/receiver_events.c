@@ -11,6 +11,10 @@
 #include "receiver_udp.h"
 #include "receiver_usb.h"
 #include "system_state.h"
+#include "wifi_ap.h"
+#include "wifi_credentials.h"
+#include "esp_random.h"
+#include "esp_wifi.h"
 
 #define BLE_WRITE_WAIT_MS 1000
 
@@ -50,10 +54,8 @@ static bool send_ble_value(const char *name, uint16_t handle, const char *value)
     return true;
 }
 
-static void handle_ble_ready(void)
+static void send_wifi_credentials(const char *ssid, const char *pass)
 {
-    char ssid[WIFI_SSID_MAX + 1];
-    char pass[WIFI_PASSWORD_MAX + 1];
     system_state_lock();
     const system_state_t *state = system_state_get();
     bool ready = state->ble_host_ready && state->ble_connected && state->ble_gatt_ready;
@@ -61,8 +63,6 @@ static void handle_ble_ready(void)
     ble_addr_t address = state->ble_mac;
     uint16_t ssid_handle = state->ble_wifi_ssid_handle;
     uint16_t pass_handle = state->ble_wifi_password_handle;
-    memcpy(ssid, state->ssid, sizeof(ssid));
-    memcpy(pass, state->pass, sizeof(pass));
     system_state_unlock();
     if (!ready) {
         ESP_LOGW(TAG, "Wi-Fi configuration skipped; BLE is no longer ready");
@@ -71,6 +71,94 @@ static void handle_ble_ready(void)
 
     if (send_ble_value("SSID", ssid_handle, ssid)) {
         send_ble_value("Password", pass_handle, pass);
+    }
+}
+
+static void handle_send_wifi_credentials(void)
+{
+    wifi_config_t config = {0};
+    esp_err_t rc = esp_wifi_get_config(WIFI_IF_AP, &config);
+    if (rc != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to read current AP configuration; rc=%s", esp_err_to_name(rc));
+        memset(&config, 0, sizeof(config));
+        return;
+    }
+    /* 驱动中的 SSID 最多 32 字节，满长度时不保证含 NUL；本地缓冲额外预留终止符。 */
+    size_t ssid_length = config.ap.ssid_len;
+    if (ssid_length == 0) {
+        ssid_length = strnlen((const char *)config.ap.ssid, sizeof(config.ap.ssid));
+    }
+    if (ssid_length > WIFI_SSID_MAX) {
+        ESP_LOGW(TAG, "Invalid current AP SSID length: %u", (unsigned)ssid_length);
+        memset(&config, 0, sizeof(config));
+        return;
+    }
+    char ssid[WIFI_SSID_MAX + 1] = {0};
+    char pass[WIFI_PASSWORD_MAX + 1] = {0};
+    memcpy(ssid, config.ap.ssid, ssid_length);
+    memcpy(pass, config.ap.password, sizeof(config.ap.password));
+    memset(&config, 0, sizeof(config));
+    if (wifi_credentials_valid(ssid, pass)) {
+        /* 使用驱动当前配置，不覆盖系统状态中的待应用自定义配置。 */
+        send_wifi_credentials(ssid, pass);
+    } else {
+        ESP_LOGW(TAG, "Current AP credentials are invalid; skipping BLE write");
+    }
+    memset(pass, 0, sizeof(pass));
+}
+
+/* 首次使用时生成四位端口，后续复用；不因重复下发更换已由 UDP 监听的端口。 */
+static uint16_t ensure_local_port(void)
+{
+    system_state_lock();
+    system_state_t *state = system_state_get();
+    state->local_port = (uint16_t)(1000 + esp_random() % 9000);
+    uint16_t port = state->local_port;
+    system_state_unlock();
+    return port;
+}
+
+static void handle_start_ap(void)
+{
+    char ssid[WIFI_SSID_MAX + 1];
+    char pass[WIFI_PASSWORD_MAX + 1];
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    if (state->use_custom_wifi_credentials) {
+        memcpy(ssid, state->ssid, sizeof(ssid));
+        memcpy(pass, state->pass, sizeof(pass));
+    } else {
+        memcpy(ssid, state->auto_ssid, sizeof(state->auto_ssid));
+        memcpy(pass, state->auto_pass, sizeof(state->auto_pass));
+    }
+    system_state_unlock();
+    /* 无效自定义配置不停止已有 AP；Wi-Fi 启停及 BLE 等待都不能持系统状态锁。 */
+    if (!wifi_credentials_valid(ssid, pass)) {
+        ESP_LOGW(TAG, "AP start skipped; invalid custom SSID/password");
+        memset(pass, 0, sizeof(pass));
+        return;
+    }
+    esp_err_t rc = receiver_wifi_ap_stop(); /* 幂等接口，未启动时无操作。 */
+    if (rc == ESP_OK) {
+        rc = receiver_wifi_ap_start(ssid, pass);
+    }
+    if (rc == ESP_OK) {
+        /* 由独立事件读取驱动实际配置并下发，避免发送尚未应用的系统状态值。 */
+        rc = receiver_events_post(RECEIVER_EVENT_SEND_WIFI_CREDENTIALS);
+        if (rc != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to post Wi-Fi credentials event; rc=%s", esp_err_to_name(rc));
+        }
+    } else {
+        ESP_LOGW(TAG, "AP restart failed; rc=%s", esp_err_to_name(rc));
+    }
+    memset(pass, 0, sizeof(pass));
+}
+
+static void handle_ble_ready(void)
+{
+    esp_err_t rc = receiver_events_post(RECEIVER_EVENT_START_AP);
+    if (rc != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to post AP start event; rc=%s", esp_err_to_name(rc));
     }
 }
 
@@ -83,14 +171,9 @@ static void handle_send_local_endpoint(void)
     ble_addr_t address = state->ble_mac;
     uint16_t ipv4_handle = state->ble_ipv4_handle;
     uint16_t port_handle = state->ble_port_handle;
-    uint16_t local_port = state->local_port;
     system_state_unlock();
     if (!ready || ipv4_handle == 0 || port_handle == 0) {
         ESP_LOGW(TAG, "Local endpoint write skipped; BLE is not ready");
-        return;
-    }
-    if (local_port == 0) {
-        ESP_LOGW(TAG, "Local endpoint write skipped; local port is not configured");
         return;
     }
 
@@ -107,6 +190,9 @@ static void handle_send_local_endpoint(void)
     }
     char ipv4[16];
     char port[6];
+    system_state_lock();
+    uint16_t local_port = system_state_get()->local_port;
+    system_state_unlock();
     snprintf(ipv4, sizeof(ipv4), IPSTR, IP2STR(&ip_info.ip));
     snprintf(port, sizeof(port), "%u", (unsigned)local_port);
     if (!send_ble_value("IPv4", ipv4_handle, ipv4)) {
@@ -122,9 +208,7 @@ static void handle_send_local_endpoint(void)
 
 static void handle_start_udp(void)
 {
-    system_state_lock();
-    uint16_t port = system_state_get()->local_port;
-    system_state_unlock();
+    uint16_t port = ensure_local_port();
     esp_err_t rc = receiver_udp_start(port != 0 ? port : RECEIVER_UDP_DEFAULT_PORT);
     if (rc != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start UDP receiver; rc=%s", esp_err_to_name(rc));
@@ -160,7 +244,7 @@ static void handle_scan_ble(void)
     }
 }
 
-const char hello_logo[] =
+const char hello_logo[] = {
     "\n\n"
     "              #########         #########   ##############################   #########                        #########                        #####################  \n"
     "             #########         #########   ##############################   #########                        #########                        #####################  \n"
@@ -176,8 +260,8 @@ const char hello_logo[] =
     "   #########         #########   #########                        #########                        #########                        #########   #########  \n"
     "  #########         #########   ##############################   ##############################   ##############################   #####################  \n"
     " #########         #########   ##############################   ##############################   ##############################   #####################  \n"
-    "#########         #########   ##############################   ##############################   ##############################   #####################  \n";
-
+    "#########         #########   ##############################   ##############################   ##############################   #####################  \n"
+};
 
 static void handle_cdc_dtr_rts_changed(void)
 {
@@ -203,6 +287,8 @@ static const struct {
     EventBits_t event;
     void (*handler)(void);
 } event_handlers[] = {
+    {RECEIVER_EVENT_START_AP, handle_start_ap},
+    {RECEIVER_EVENT_SEND_WIFI_CREDENTIALS, handle_send_wifi_credentials},
     {RECEIVER_EVENT_CDC_DTR_RTS_CHANGED, handle_cdc_dtr_rts_changed},
     {RECEIVER_EVENT_SCAN_BLE, handle_scan_ble},
     {RECEIVER_EVENT_CONNECT_BLE, handle_connect_ble},

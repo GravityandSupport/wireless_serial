@@ -33,6 +33,12 @@ extern "C" {
  */
 #define RECEIVER_EVENT_CDC_DTR_RTS_CHANGED ((EventBits_t)1U << 5)
 
+/* 按当前凭据模式启动 AP；已启动时先停止再启动，成功后继续 BLE 配网下发。 */
+#define RECEIVER_EVENT_START_AP ((EventBits_t)1U << 6)
+
+/* 读取 Wi-Fi 驱动当前 AP 配置，通过 BLE 下发实际 SSID 和密码；不读取待应用的自定义值。 */
+#define RECEIVER_EVENT_SEND_WIFI_CREDENTIALS ((EventBits_t)1U << 7)
+
 /* 在 system_state_init 之后、启动事件生产者之前调用，仅用于启动初始化。
  * 创建共享事件组和处理任务，重复初始化无操作。
  */

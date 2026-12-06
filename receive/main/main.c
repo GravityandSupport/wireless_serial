@@ -86,19 +86,7 @@ void app_main(void)
     ESP_ERROR_CHECK(receiver_events_init());
     /* HID 任务会访问系统状态及事件组，必须在二者初始化成功后启用 USB。 */
     ESP_ERROR_CHECK(receiver_usb_init());
-    /* 调试阶段：BLE 扫描/连接之前先启动 AP，使用与下发给发送端相同的配置。
-     * TODO: 正式流程移到专门的消息处理入口，由消息触发 AP 广播。
-     * Wi-Fi 启动可能阻塞，必须释放系统状态锁后调用。
-     */
-    char ap_ssid[WIFI_SSID_MAX + 1];
-    char ap_pass[WIFI_PASSWORD_MAX + 1];
-    system_state_lock();
-    const system_state_t *state = system_state_get();
-    memcpy(ap_ssid, state->ssid, sizeof(ap_ssid));
-    memcpy(ap_pass, state->pass, sizeof(ap_pass));
-    system_state_unlock();
-    ESP_ERROR_CHECK(receiver_wifi_ap_start(ap_ssid, ap_pass));
-    memset(ap_pass, 0, sizeof(ap_pass));
+    /* AP 由启动事件开启；BLE 就绪后投递该事件，不再在开机阶段启动 AP。 */
 
     ESP_ERROR_CHECK(nimble_port_init());
     receiver_scan_init();

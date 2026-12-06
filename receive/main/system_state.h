@@ -17,6 +17,7 @@ extern "C" {
 
 #define WIFI_SSID_MAX 32
 #define WIFI_PASSWORD_MAX 64
+#define WIFI_AUTO_CREDENTIAL_LENGTH 8 /* 自动 SSID、密码的可见 ASCII 字符数，不含结尾 NUL。 */
 
 typedef struct {
     ble_addr_t address;          /* BLE 地址及地址类型，不是出厂 MAC 特征值。 */
@@ -56,10 +57,12 @@ typedef struct {
     uint16_t ble_wifi_ssid_handle;
     uint16_t ble_wifi_password_handle;
 
-    /* Wi-Fi 配置字符串，长度以字节计，额外一字节保存结尾 NUL。
-     * 初始为空字符串；读写时使用系统状态锁。*/
+    /* 自定义 Wi-Fi 配置，长度以字节计，额外一字节保存结尾 NUL；读写时持状态锁。 */
     char ssid[WIFI_SSID_MAX + 1];
     char pass[WIFI_PASSWORD_MAX + 1];
+    bool use_custom_wifi_credentials; /* false：使用开机生成值；true：使用上面的自定义值。 */
+    char auto_ssid[WIFI_AUTO_CREDENTIAL_LENGTH + 1]; /* 开机生成，切换模式不覆盖自定义配置。 */
+    char auto_pass[WIFI_AUTO_CREDENTIAL_LENGTH + 1];
 
     /* 本地业务监听端口，1..65535；0 表示未配置，不通过 BLE 下发。
      * 在持有系统状态锁时设置；与网络服务实际使用的端口保持一致。

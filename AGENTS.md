@@ -21,6 +21,14 @@
 
 ## 自定义 USB HID 通讯协议
 
+- AP 不再开机启动；BLE 就绪后投递 `RECEIVER_EVENT_START_AP`（bit 6），先停再启 AP，
+  成功后投递 `RECEIVER_EVENT_SEND_WIFI_CREDENTIALS`（bit 7），处理时用 `esp_wifi_get_config`
+  读取当前 AP 实际配置，再调用 `send_wifi_credentials` 下发；不使用待应用的自定义值。
+  自动凭据开机各生成 8 位可见 ASCII（`!`..`~`），
+  与自定义值分开保存；`use_custom_wifi_credentials` 默认为 false。
+- PC 新命令 `ble_ap_default 0/1`、`ble_ssid <文本>`、`ble_pass <文本>` 使用
+  `0x2002/0x01`、`0x2002/0x02`、`0x2002/0x03`，只更新配置，下一次 AP 事件生效。
+  SSID 1..32 字节，密码空或 8..58 字节；本地端口首次 AP 启动时随机生成四位数并复用。
 - 用户要求持续记录并扩充设备与 PC 的自定义 HID 协议。
 - 协议表及待明确事项以 `docs/usb_hid_protocol.md` 为准；变更相关代码时同步维护。
 - 帧结构：`AA 55` + 2 字节大端功能码 + 1 字节子功能码 + 1 字节数据长度 + 数据。

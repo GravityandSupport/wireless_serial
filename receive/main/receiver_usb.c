@@ -205,8 +205,55 @@ static void hid_receive_task(void *arg)
                     break;
                 }
                 break;
+            case RECEIVER_HID_FUNC_WIFI:
+                switch (sub_function_code) {
+                case RECEIVER_HID_SUB_WIFI_AP_DEFAULT: {
+                    if (data_length != 1 ||
+                        (data[0] != RECEIVER_HID_AP_AUTO_CREDENTIALS &&
+                         data[0] != RECEIVER_HID_AP_CUSTOM_CREDENTIALS)) {
+                        ESP_LOGW(TAG, "AP credential mode requires one byte: 00 or 01");
+                        break;
+                    }
+                    system_state_lock();
+                    system_state_get()->use_custom_wifi_credentials =
+                        data[0] == RECEIVER_HID_AP_CUSTOM_CREDENTIALS;
+                    system_state_unlock();
+                    /* 只更新下一次 AP 启动的模式，不在 HID 接收任务中执行 Wi-Fi 启停。 */
+                    break;
+                }
+                case RECEIVER_HID_SUB_WIFI_SET_SSID: {
+                    if (data_length == 0 || data_length > WIFI_SSID_MAX ||
+                        memchr(data, '\0', data_length) != NULL) {
+                        ESP_LOGW(TAG, "Invalid AP SSID length or embedded NUL");
+                        break;
+                    }
+                    system_state_lock();
+                    system_state_t *state = system_state_get();
+                    memcpy(state->ssid, data, data_length);
+                    state->ssid[data_length] = '\0';
+                    system_state_unlock();
+                    break;
+                }
+                case RECEIVER_HID_SUB_WIFI_SET_PASS: {
+                    if ((data_length != 0 && (data_length < 8 || data_length > RECEIVER_HID_MAX_DATA_SIZE)) ||
+                        memchr(data, '\0', data_length) != NULL) {
+                        ESP_LOGW(TAG, "Invalid AP password length or embedded NUL");
+                        break;
+                    }
+                    system_state_lock();
+                    system_state_t *state = system_state_get();
+                    /* 清除旧密码尾部；允许零长度配置，表示开放 AP。 */
+                    memset(state->pass, 0, sizeof(state->pass));
+                    memcpy(state->pass, data, data_length);
+                    system_state_unlock();
+                    break;
+                }
+                default:
+                    ESP_LOGW(TAG, "Unknown AP configuration sub-function: 0x%02X", (unsigned)sub_function_code);
+                    break;
+                }
+                break;
             default:
-                /* RECEIVER_HID_FUNC_WIFI 当前仅定义设备向 PC 上报，不作为主机命令处理。 */
                 ESP_LOGW(TAG, "Unknown HID command; function=0x%04X", (unsigned)function_code);
                 break;
             }

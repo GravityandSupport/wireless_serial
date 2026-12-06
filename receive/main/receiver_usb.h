@@ -22,12 +22,21 @@
 /* 设备→PC：单字节连接状态，00 成功，01 失败，02 设备不匹配将断开，03 已断开。 */
 #define RECEIVER_HID_SUB_BLE_CONNECT_RESULT 0x03
 
-/* 主功能码：设备→PC 上报 Wi-Fi AP 状态及接入设备信息。 */
+/* 主功能码：PC→设备设置 AP 参数；设备→PC 上报 AP 状态及接入设备信息。 */
 #define RECEIVER_HID_FUNC_WIFI 0x2002
+/* PC→设备：1 字节凭据模式，00 使用开机随机值，01 使用自定义 SSID/密码。 */
+#define RECEIVER_HID_SUB_WIFI_AP_DEFAULT 0x01
+/* PC→设备：SSID 原始 UTF-8 字节，长度 1..32，不包含结尾 NUL。 */
+#define RECEIVER_HID_SUB_WIFI_SET_SSID 0x02
+/* PC→设备：密码原始字节，空密码或 8..58 字节；单帧数据最多 58 字节。 */
+#define RECEIVER_HID_SUB_WIFI_SET_PASS 0x03
 /* 设备→PC：AP 启动成功，数据长度为 0，无数据内容。 */
 #define RECEIVER_HID_SUB_WIFI_AP_STARTED 0x01
 /* 设备→PC：有设备成功接入 Wi-Fi，数据为该设备 MAC 地址（编码待明确）。 */
 #define RECEIVER_HID_SUB_WIFI_DEVICE_CONNECTED 0x02
+
+#define RECEIVER_HID_AP_AUTO_CREDENTIALS 0x00   /* 设备开机随机生成 SSID 和密码，各 8 字符。 */
+#define RECEIVER_HID_AP_CUSTOM_CREDENTIALS 0x01 /* 使用主机配置的自定义 SSID 和密码。 */
 
 /* 扫描单字节回复状态；仅 ble_gap_disc 返回 0 才能上报启动成功。 */
 #define RECEIVER_HID_SCAN_STARTED 0x00   /* 扫描已实际启动。 */

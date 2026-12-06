@@ -35,6 +35,38 @@ class HidProtocolTests(unittest.TestCase):
             with self.subTest(address=address):
                 self.assertEqual(hid.parse_address(address), bytes.fromhex("01 23 45 67 89 ab"))
 
+    def test_ap_configuration_wire_bytes(self):
+        cases = (
+            ("ble_ap_default 0", "aa 55 20 02 01 01 00"),
+            ("ble_ap_default 1", "aa 55 20 02 01 01 01"),
+            ("ble_ssid my_ap", "aa 55 20 02 02 05 6d 79 5f 61 70"),
+            ("ble_pass Abc12!@#", "aa 55 20 02 03 08 41 62 63 31 32 21 40 23"),
+            ("ble_pass", "aa 55 20 02 03 00"),
+        )
+        for command, frame in cases:
+            with self.subTest(command=command):
+                hid.execute_command(self.device, command)
+                expected = bytes.fromhex(frame)
+                self.assertEqual(self.device.write.call_args.args[0],
+                                 b"\x00" + expected.ljust(64, b"\x00"))
+
+    def test_ap_configuration_counts_utf8_bytes(self):
+        hid.execute_command(self.device, "ble_ssid 测试AP")
+        report = self.device.write.call_args.args[0]
+        data = "测试AP".encode("utf-8")
+        self.assertEqual(report[6], len(data))
+        self.assertEqual(report[7:7 + len(data)], data)
+        hid.execute_command(self.device, "ble_pass " + "a" * 58)
+        self.assertEqual(self.device.write.call_args.args[0][6], 58)
+
+    def test_invalid_ap_configuration_does_not_write(self):
+        for command in ("ble_ap_default", "ble_ap_default 2", "ble_ap_default 01", "ble_ssid",
+                        "ble_ssid " + "测" * 11, "ble_pass short", "ble_pass " + "x" * 59,
+                        "ble_ssid a\x00b", "ble_pass abcd\x00efgh"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                hid.execute_command(self.device, command)
+        self.device.write.assert_not_called()
+
     def test_invalid_commands_do_not_write(self):
         for command in ("ble_scan extra", "ble_connect", "ble_connect ABC", "ble_connect GG",
                         "ble_connect AA:BB-CC", "ble_connect " + "AA" * 59, "unknown", "quit extra"):
