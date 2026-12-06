@@ -24,6 +24,66 @@ static size_t hid_read_index;
 static portMUX_TYPE hid_receive_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t hid_receive_task_handle;
 static _lock_t hid_send_lock;
+static _lock_t cdc_send_lock;
+
+esp_err_t receiver_usb_send_cdc(const uint8_t *data, size_t length,
+                               TickType_t timeout_ticks, size_t *queued)
+{
+    if (queued != NULL) {
+        *queued = 0;
+    }
+    if (data == NULL && length != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    TickType_t start = xTaskGetTickCount();
+    /* 尝试获取到锁 */
+    while (_lock_try_acquire(&cdc_send_lock) != 0) {
+        if (!tusb_cdc_acm_initialized(TINYUSB_CDC_ACM_0) || !tud_ready()) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (timeout_ticks != portMAX_DELAY &&
+            (TickType_t)(xTaskGetTickCount() - start) >= timeout_ticks) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(1);
+    }
+
+    size_t offset = 0;
+    esp_err_t rc;
+    for (;;) {
+        if (!tusb_cdc_acm_initialized(TINYUSB_CDC_ACM_0) || !tud_ready()) {
+            rc = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        /* 0 允许一次非阻塞尝试；有限等待使用无符号差值，兼容 tick 计数回绕。 */
+        if (timeout_ticks != 0 && timeout_ticks != portMAX_DELAY &&
+            (TickType_t)(xTaskGetTickCount() - start) >= timeout_ticks) {
+            rc = ESP_ERR_TIMEOUT;
+            break;
+        }
+        if (offset < length) {
+            offset += tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0,
+                                                 data + offset, length - offset);
+        }
+        rc = tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
+        if ((offset == length && rc == ESP_OK) ||
+            (rc != ESP_OK && rc != ESP_ERR_NOT_FINISHED)) {
+            break;
+        }
+        if (timeout_ticks != portMAX_DELAY &&
+            (TickType_t)(xTaskGetTickCount() - start) >= timeout_ticks) {
+            rc = ESP_ERR_TIMEOUT;
+            break;
+        }
+        vTaskDelay(1);
+    }
+    _lock_release(&cdc_send_lock);
+    if (queued != NULL) {
+        *queued = offset;
+    }
+    return rc;
+}
 
 esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length)
@@ -245,6 +305,34 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
     }
 }
 
+static void on_line_state_changed(int itf, cdcacm_event_t *event)
+{
+    if (event->type != CDC_EVENT_LINE_STATE_CHANGED) {
+        return;
+    }
+    bool dtr = event->line_state_changed_data.dtr;
+    bool rts = event->line_state_changed_data.rts;
+    system_state_lock();
+    system_state_t *state = system_state_get();
+    bool dtr_changed = state->dtr_state != dtr || state->rts_state != rts;
+    state->dtr_state = dtr;
+    state->rts_state = rts;
+    system_state_unlock();
+    /* 先保存最新状态并解锁，再投递事件；RTS 单独变化及重复 DTR 不触发此事件。 */
+    if (dtr_changed) {
+        esp_err_t rc = receiver_events_post(RECEIVER_EVENT_CDC_DTR_RTS_CHANGED);
+        if (rc != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to post CDC DTR/RTS change event; rc=%s", esp_err_to_name(rc));
+        }
+    }
+}
+
+static void on_line_coding_changed(int itf, cdcacm_event_t *event)
+{
+    cdc_line_coding_t const *line_coding = event->line_coding_changed_data.p_line_coding;
+    ESP_LOGI("CDC", "Port %d baud rate: %" PRIu32, itf, line_coding->bit_rate);
+}
+
 esp_err_t receiver_usb_init(void)
 {
     /* 必须在安装 USB 驱动前创建任务，确保首个 OUT 报告也能被通知处理。 */
@@ -272,6 +360,8 @@ esp_err_t receiver_usb_init(void)
         .usb_dev = TINYUSB_USBDEV_0,
         .cdc_port = TINYUSB_CDC_ACM_0,
         .callback_rx = cdc_rx,
+        .callback_line_state_changed = on_line_state_changed,
+        .callback_line_coding_changed = on_line_coding_changed,
     };
     ret = tusb_cdc_acm_init(&cdc);
     if (ret != ESP_OK) {

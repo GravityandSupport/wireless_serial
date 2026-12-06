@@ -66,6 +66,9 @@ typedef struct {
      */
     uint16_t local_port;
 
+    bool dtr_state; /* USB CDC DTR 信号状态，true 表示主机已打开端口。 */
+    bool rts_state; /* USB CDC RTS 信号状态，true 表示主机已准备接收数据。 */
+
 } system_state_t;
 
 esp_err_t system_state_init(void);

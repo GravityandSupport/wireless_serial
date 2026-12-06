@@ -2,11 +2,16 @@
 
 ## UDP 转发到 USB CDC
 
+- DTR 实际变化时，`on_line_state_changed` 保存 DTR/RTS 最新值后投递
+  `RECEIVER_EVENT_CDC_DTR_CHANGED`（bit 5）；RTS 单独变化不触发，重复事件可合并。
 - `receiver_udp.c` 使用独立接收、发送任务和 `UDP_RECEIVE_DATA_COUNT`（当前 10）槽环形缓冲。
   读写下标均严格循环递增，满时丢弃新包，不覆盖旧数据，也不等待 USB 发送。
 - 发送任务使用任务通知唤醒，一次唤醒排空全部待发数据；缓冲非空时持续发送/重试，
   不等待新 UDP 包触发。USB 忙或未就绪时保留队头槽位和已入队偏移，完成后才释放槽位。
 - 发送任务只创建一次；接收异常重启不清空旧缓冲，保证旧数据排在新数据前发送。
+- CDC 发送统一调用 `receiver_usb_send_cdc(data, length, timeout_ticks, queued)`，实现位于
+  `receiver_usb.c`；总超时包含锁等待，0 为非阻塞尝试，`portMAX_DELAY` 为永久等待。
+  真正错误立即返回，`queued` 返回已入队字节数；UDP 使用永久等待并保留进度处理错误重试。
 
 ## 代码编写偏好
 

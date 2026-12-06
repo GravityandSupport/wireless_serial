@@ -12,8 +12,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "system_state.h"
-#include "tinyusb.h"
-#include "tusb_cdc_acm.h"
+#include "receiver_usb.h"
 
 static const char *TAG = "receiver_udp";
 #define UDP_RECEIVE_TASK_STACK_SIZE 4096
@@ -78,30 +77,18 @@ static void udp_send_task(void *arg)
             portEXIT_CRITICAL(&udp_buffer_lock);
 
             /* use 保持 true，槽位在整个发送期间归本任务独占，无须持锁等待 USB。 */
-            size_t offset = 0;
             esp_err_t last_error = ESP_OK;
             for (;;) {
-                esp_err_t rc = ESP_ERR_INVALID_STATE;
-                if (tud_ready()) {
-                    if (offset < length) {
-                        offset += tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0,
-                                                             entry->data + offset, length - offset);
-                    }
-                    rc = tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
-                    if (offset == length && rc == ESP_OK) {
-                        break;
-                    }
+                size_t queued = 0;
+                esp_err_t rc = receiver_usb_send_cdc(entry->data, length,
+                                                    portMAX_DELAY, NULL);
+                if (rc == ESP_OK) {
+                    break;
                 }
-                // 如果电脑上的串口助手没有打开，或者 USB 线被拔掉，tinyusb_cdcacm_write_flush 会返回 ESP_ERR_NOT_FINISHED
-                if (rc != ESP_OK && rc != ESP_ERR_NOT_FINISHED && rc != last_error) {
-                    ESP_LOGW(TAG, "CDC send paused; rc=%s queued=%u remaining=%u",
-                             esp_err_to_name(rc), (unsigned)offset, (unsigned)(length - offset));
+                if (rc != last_error) {
+                    ESP_LOGW(TAG, "CDC send paused; rc=%s", esp_err_to_name(rc));
                 }
                 last_error = rc;
-                /* 忙或未就绪时保留队头及偏移量，主动重试；不能等待下一包 UDP 才继续。
-                 * 仅发送任务让出 CPU，接收任务可继续接收并填充其他槽位。
-                 */
-                vTaskDelay(1);
             }
 
             portENTER_CRITICAL(&udp_buffer_lock);

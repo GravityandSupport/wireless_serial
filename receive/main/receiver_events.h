@@ -28,6 +28,11 @@ extern "C" {
 /* HID 请求一次 5000 ms BLE 扫描；调用 ble_scan_once，实际启动结果由扫描模块上报。 */
 #define RECEIVER_EVENT_SCAN_BLE ((EventBits_t)1U << 4)
 
+/* USB CDC DTR 实际变化，处理时读取 system_state_t.dtr_state/rts_state。
+ * 事件位不携带数据，快速连续变化可能合并，处理函数读取的是最新状态。
+ */
+#define RECEIVER_EVENT_CDC_DTR_RTS_CHANGED ((EventBits_t)1U << 5)
+
 /* 在 system_state_init 之后、启动事件生产者之前调用，仅用于启动初始化。
  * 创建共享事件组和处理任务，重复初始化无操作。
  */

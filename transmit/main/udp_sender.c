@@ -32,8 +32,7 @@ static void udp_send_task(void *arg)
     }
     uint32_t sequence = 0;
     bool waiting_for_wifi = false;
-        struct sockaddr_in destination = target;
-
+    struct sockaddr_in destination = target;
     vTaskDelay(pdMS_TO_TICKS(5000));
 
     for (;;) {
