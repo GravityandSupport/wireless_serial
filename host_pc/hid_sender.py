@@ -16,7 +16,13 @@ HID_FUNC_BLE = 0x2001
 HID_SUB_BLE_SCAN = 0x01  # PC 请求扫描；设备回复单字节扫描状态。
 HID_SUB_BLE_DEVICE_FOUND = 0x02  # 设备向 PC 上报发现设备的 addr。
 HID_SUB_BLE_CONNECT = 0x02  # PC 下发待连接地址；按通讯方向与设备上报区分。
-HID_SUB_BLE_CONNECT_RESULT = 0x03  # 设备回复单字节连接结果：00 成功 / 01 失败。
+HID_SUB_BLE_CONNECT_RESULT = 0x03  # 设备回复单字节连接状态，见 HID_CONNECT_*。
+
+# 连接状态与固件 receiver_usb.h 对齐，避免在解析分支中使用裸数值。
+HID_CONNECT_SUCCESS = 0x00  # 全部目标特征发现成功。
+HID_CONNECT_FAILED = 0x01  # 连接请求失败。
+HID_CONNECT_MISMATCH = 0x02  # 设备不匹配，将主动断开。
+HID_CONNECT_DISCONNECTED = 0x03  # 连接已断开。
 
 # 主功能码：设备向 PC 上报 Wi-Fi AP 状态及接入设备信息。
 HID_FUNC_WIFI = 0x2002
@@ -86,7 +92,13 @@ def handle_received_report(report):
                        if data else "扫描设备上报无效：缺少 addr 数据")
         elif sub_function_code == HID_SUB_BLE_CONNECT_RESULT:
             if len(data) == 1:
-                message = {0: "蓝牙连接成功", 1: "蓝牙连接失败"}.get(data[0], f"未知连接状态：0x{data[0]:02X}")
+                statuses = {
+                    HID_CONNECT_SUCCESS: "蓝牙连接成功",
+                    HID_CONNECT_FAILED: "蓝牙连接失败",
+                    HID_CONNECT_MISMATCH: "连接到的设备不匹配，将断开连接",
+                    HID_CONNECT_DISCONNECTED: "蓝牙连接断开",
+                }
+                message = statuses.get(data[0], f"未知连接状态：0x{data[0]:02X}")
             else:
                 message = f"连接回复无效，期望 1 字节状态：{data.hex(' ')}"
         else:

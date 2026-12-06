@@ -48,7 +48,7 @@ int ble_scan_once(uint32_t duration_ms)
         system_state_unlock();
         return BLE_HS_ENOTSYNCED;
     }
-    if (state->scan_running || state->ble_connecting || state->ble_connected) {
+    if (state->scan_running) {
         system_state_unlock();
         return BLE_HS_EBUSY;
     }

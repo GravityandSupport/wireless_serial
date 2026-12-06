@@ -5,6 +5,7 @@
 #include "nimble/nimble_port.h"
 #include "host/ble_hs.h"
 #include "receiver_events.h"
+#include "receiver_usb.h"
 #include "host/ble_att.h"
 
 static const char *TAG = "receiver_connect";
@@ -36,6 +37,17 @@ static struct {
 
 static int connection_gap_event(struct ble_gap_event *event, void *arg);
 static void start_connect(struct ble_npl_event *event);
+
+/* 复用连接状态上报，调用前必须释放系统状态锁；提交失败只记录日志。 */
+static void send_connection_status(uint8_t status)
+{
+    esp_err_t rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                        RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
+    if (rc != ESP_OK) {
+        ESP_LOGW(TAG, "BLE connection status reply failed; status=%u rc=%s",
+                 (unsigned)status, esp_err_to_name(rc));
+    }
+}
 
 static bool same_address(const ble_addr_t *a, const ble_addr_t *b)
 {
@@ -126,19 +138,19 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
             ESP_LOGI(TAG, "All six characteristics discovered");
         } else {
             ESP_LOGW(TAG, "Some characteristics not found; status=%d", status);
-            /* 特征不完整时主动断开；先释放状态锁，避免协议栈操作与状态回调发生锁冲突。 */
-            system_state_unlock();
-            int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
-            if (rc != 0) {
-                ESP_LOGW(TAG, "Failed to terminate incomplete BLE connection; rc=%d", rc);
-            }
-            /* 这里只提交断开请求，实际链路状态由 DISCONNECT 回调更新。 */
-            finish_request(status, (uint32_t)(uintptr_t)arg);
-            return 0;
         }
     }
     system_state_unlock();
     finish_request(status, (uint32_t)(uintptr_t)arg);
+    if (status == 0){
+        send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
+    } else {
+        send_connection_status(RECEIVER_HID_CONNECT_MISMATCH);
+        int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "Failed to terminate incomplete BLE connection; rc=%d", rc);
+        }
+    }
     return 0;
 }
 
@@ -182,6 +194,7 @@ static int connection_gap_event(struct ble_gap_event *event, void *arg)
     if (event->type == BLE_GAP_EVENT_CONNECT) {
         if (event->connect.status != 0) {
             finish_request(event->connect.status, (uint32_t)(uintptr_t)arg);
+            send_connection_status(RECEIVER_HID_CONNECT_FAILED);
         } else {
             /* 先保存实际链路状态，后续发现回调才能验证连接句柄。 */
             system_state_lock();
@@ -209,6 +222,7 @@ static int connection_gap_event(struct ble_gap_event *event, void *arg)
         system_state_unlock();
         if (current) {
             finish_request(BLE_HS_ENOTCONN, (uint32_t)(uintptr_t)arg);
+            send_connection_status(RECEIVER_HID_CONNECT_DISCONNECTED);
         }
     }
     return 0;

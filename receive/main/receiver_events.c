@@ -140,12 +140,18 @@ static void handle_connect_ble(void)
     int rc = receiver_connect_device(&address);
     if (rc != 0) {
         ESP_LOGW(TAG, "BLE connection request failed; rc=%d", rc);
+        uint8_t status = RECEIVER_HID_CONNECT_FAILED; /* 连接请求失败，使用连接状态宏。 */
+        esp_err_t send_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                                 RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
+        if (send_rc != ESP_OK) {
+            ESP_LOGW(TAG, "BLE connection failure reply failed; rc=%s", esp_err_to_name(send_rc));
+        }
     }
 }
 
 static void handle_scan_ble(void)
 {
-    int rc = ble_scan_once(5000);
+    int rc = ble_scan_once(3500);
     if (rc != 0) {
         uint8_t status = RECEIVER_HID_SCAN_FAILED;
         esp_err_t send_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,

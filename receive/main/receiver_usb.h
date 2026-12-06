@@ -17,7 +17,7 @@
 #define RECEIVER_HID_SUB_BLE_DEVICE_FOUND 0x02
 /* PC→设备：发送待连接的 BLE 地址；与设备上报的 02 通过通讯方向区分。 */
 #define RECEIVER_HID_SUB_BLE_CONNECT 0x02
-/* 设备→PC：单字节连接结果，00 连接成功，01 连接失败。 */
+/* 设备→PC：单字节连接状态，00 成功，01 失败，02 设备不匹配将断开，03 已断开。 */
 #define RECEIVER_HID_SUB_BLE_CONNECT_RESULT 0x03
 
 /* 主功能码：设备→PC 上报 Wi-Fi AP 状态及接入设备信息。 */
@@ -32,6 +32,12 @@
 #define RECEIVER_HID_SCAN_COMPLETED 0x01 /* 扫描完成。 */
 #define RECEIVER_HID_SCAN_BUSY 0x02      /* 扫描事件已排队或正在扫描，拒绝重复启动。 */
 #define RECEIVER_HID_SCAN_FAILED 0x03    /* 状态不允许、事件投递失败或扫描启动失败。 */
+
+/* BLE 连接状态，通过 RECEIVER_HID_SUB_BLE_CONNECT_RESULT 上报。 */
+#define RECEIVER_HID_CONNECT_SUCCESS 0x00      /* 全部目标特征发现成功，设备匹配。 */
+#define RECEIVER_HID_CONNECT_FAILED 0x01       /* 连接请求失败。 */
+#define RECEIVER_HID_CONNECT_MISMATCH 0x02     /* 设备不匹配，将主动断开连接。 */
+#define RECEIVER_HID_CONNECT_DISCONNECTED 0x03 /* 已收到当前连接的 DISCONNECT 事件。 */
 
 /* 普通任务调用，不可在 ISR 中调用；通过 USB HID 向 PC 发送协议帧。
  * 帧格式：AA 55 功能码高字节 功能码低字节 子功能码 数据长度 数据，尾部补零。

@@ -98,7 +98,7 @@ static void hid_receive_task(void *arg)
                         system_state_t *state = system_state_get();
                         if (state->scan_running) {
                             status = RECEIVER_HID_SCAN_BUSY;
-                        } else if (state->ble_host_ready && !state->ble_connecting && !state->ble_connected) {
+                        } else if (state->ble_host_ready) {
                             status = RECEIVER_HID_SCAN_STARTED;
                         }
                         system_state_unlock();
