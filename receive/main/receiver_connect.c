@@ -1,5 +1,7 @@
 #include "receiver_connect.h"
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "system_state.h"
 #include "esp_log.h"
 #include "nimble/nimble_port.h"
@@ -268,8 +270,31 @@ int receiver_connect_device(const ble_addr_t *address)
     } else if (state->scan_running || state->ble_connecting) {
         rc = BLE_HS_EBUSY;
     } else if (state->ble_connected) {
-        rc = BLE_HS_EALREADY;
-    } else {
+        uint16_t handle = state->ble_conn_handle;
+        /* 不持状态锁调用协议栈或等待，否则 DISCONNECT 回调无法更新 ble_connected。 */
+        system_state_unlock();
+        int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (terminate_rc != 0) {
+            ESP_LOGW(TAG, "Failed to terminate current BLE connection; rc=%d", terminate_rc);
+        }
+        system_state_lock();
+        state = system_state_get();
+        for (int i = 0; i < 10 && state->ble_connected; ++i) {
+            system_state_unlock();
+            vTaskDelay(pdMS_TO_TICKS(10));
+            system_state_lock();
+            state = system_state_get();
+        }
+        if (state->ble_connected) {
+            rc = BLE_HS_EALREADY;
+        } else if (!state->ble_host_ready) {
+            rc = BLE_HS_ENOTSYNCED;
+        } else if (state->scan_running || state->ble_connecting) {
+            /* 等待期间其他任务可能改变状态，继续连接前必须重新检查。 */
+            rc = BLE_HS_EBUSY;
+        }
+    }
+    if (rc == 0) {
         bool found = false;
         for (size_t i = 0; i < state->sender_count; ++i) {
             if (same_address(&state->senders[i].address, address)) {
