@@ -209,7 +209,7 @@ static void handle_send_local_endpoint(void)
 static void handle_start_udp(void)
 {
     uint16_t port = ensure_local_port();
-    esp_err_t rc = receiver_udp_start(port != 0 ? port : RECEIVER_UDP_DEFAULT_PORT);
+    esp_err_t rc = receiver_udp_start(port);
     if (rc != ESP_OK) {
         ESP_LOGE(TAG, "Failed to start UDP receiver; rc=%s", esp_err_to_name(rc));
     }

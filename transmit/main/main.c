@@ -18,6 +18,7 @@
  */
 
 #include "esp_log.h"
+#include "esp_system.h"
 #include "nvs_flash.h"
 #include "wifi_station.h"
 /* 低功耗蓝牙协议栈、主机任务和 GAP 接口。 */
@@ -236,6 +237,7 @@ bleprph_gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
+        esp_restart(); /* 蓝牙断开后立即重启，重新执行完整初始化；保留后续原有代码。 */
         MODLOG_DFLT(INFO, "disconnect; reason=%d ", event->disconnect.reason);
         bleprph_print_conn_desc(&event->disconnect.conn);
         MODLOG_DFLT(INFO, "\n");

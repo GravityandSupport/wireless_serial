@@ -4,7 +4,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-#include <sys/lock.h>
+#include <pthread.h>
+#include <time.h>
+#include <sys/select.h>
 #include <unistd.h>
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
@@ -13,11 +15,13 @@
 #include "esp_log.h"
 #include "system_state.h"
 #include "receiver_usb.h"
+#include "esp_vfs_eventfd.h"
 
 static const char *TAG = "receiver_udp";
 #define UDP_RECEIVE_TASK_STACK_SIZE 4096
 #define UDP_SEND_TASK_STACK_SIZE 4096
 #define UDP_RECEIVE_DATA_COUNT 10 /* 环形缓冲槽位数，包含发送任务正在使用的槽位。 */
+#define UDP_STOP_TIMEOUT_MS 1000 /* 启动前等待旧接收任务退出的最长时间。 */
 
 typedef struct {
     uint8_t data[RECEIVER_UDP_BUFFER_SIZE];
@@ -25,9 +29,10 @@ typedef struct {
     bool use; /* true：待发送或发送中；仅发送完成后释放，不能被接收任务覆盖。 */
 } udp_receive_data_context_t;
 
-static _lock_t api_lock;
+static pthread_mutex_t api_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t receive_stopped = PTHREAD_COND_INITIALIZER;
 static int active_socket = -1;
-static uint16_t active_port;
+static int exit_event_fd = -1; /* 与当前接收任务同生命周期，仅在 api_lock 保护下创建/关闭/写入。 */
 static TaskHandle_t udp_send_task_handle;
 static portMUX_TYPE udp_buffer_lock = portMUX_INITIALIZER_UNLOCKED;
 static udp_receive_data_context_t udp_receive_data[UDP_RECEIVE_DATA_COUNT];
@@ -103,6 +108,8 @@ static void udp_send_task(void *arg)
 static void udp_receive_task(void *arg)
 {
     int sock = (int)(intptr_t)arg;
+    int wake_fd = exit_event_fd;
+    int max_fd = sock > wake_fd ? sock : wake_fd;
     bool ring_full_logged = false;
 
     for (;;) {
@@ -110,14 +117,20 @@ static void udp_receive_task(void *arg)
         fd_set read_fds;
         FD_ZERO(&read_fds);
         FD_SET(sock, &read_fds);
-        struct timeval timeout = {.tv_sec = 1, .tv_usec = 0};
-        int ready = select(sock + 1, &read_fds, NULL, NULL, &timeout);
+        FD_SET(wake_fd, &read_fds);
+        int ready = select(max_fd + 1, &read_fds, NULL, NULL, NULL);
         if (ready < 0) {
             int error = errno;
             if (error == EINTR) {
                 continue;
             }
             ESP_LOGE(TAG, "select failed; errno=%d", error);
+            break;
+        }
+        /* 退出事件优先于 UDP 数据，持续来包时也能立即结束等待和接收。 */
+        if (FD_ISSET(wake_fd, &read_fds)) {
+            uint64_t value;
+            read(wake_fd, &value, sizeof(value));
             break;
         }
         if (ready == 0 || !FD_ISSET(sock, &read_fds)) {
@@ -155,19 +168,75 @@ static void udp_receive_task(void *arg)
         //          (int)length, receive_buffer);
     }
 
-    _lock_acquire(&api_lock);
+    pthread_mutex_lock(&api_lock);
     close(sock);
+    close(wake_fd);
+    exit_event_fd = -1;
     system_state_lock();
     system_state_t *state = system_state_get();
-    if (state->local_port == active_port) {
-        state->local_port = 0;
-    }
     system_state_unlock();
     active_socket = -1;
-    active_port = 0;
-    _lock_release(&api_lock);
+    /* 先完成全部共享状态清理再广播；等待者在同一互斥锁下检查 active_socket。 */
+    pthread_cond_broadcast(&receive_stopped);
+    pthread_mutex_unlock(&api_lock);
     ESP_LOGW(TAG, "UDP receiver stopped");
     vTaskDelete(NULL);
+}
+
+/* 调用者持有 api_lock；条件等待会原子释放锁，使接收任务能够执行退出清理。 */
+static esp_err_t udp_stop_locked(uint32_t timeout_ms)
+{
+    if (active_socket == -1) {
+        return ESP_OK;
+    }
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+        return ESP_FAIL;
+    }
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    while (active_socket != -1) {
+        uint64_t value = 1;
+        ssize_t written;
+        do {
+            written = write(exit_event_fd, &value, sizeof(value));
+        } while (written < 0 && errno == EINTR); // 一直写，直接写结束事件成功
+        if (written != (ssize_t)sizeof(value)) {
+            return ESP_FAIL;
+        }
+        int error = pthread_cond_timedwait(&receive_stopped, &api_lock, &deadline);
+        /* 广播/虚假唤醒不代表已经退出；并发启动者若创建了新任务，继续使用原总截止时间。 */
+        if (active_socket == -1) {
+            return ESP_OK;
+        }
+        if (error == ETIMEDOUT) {
+            return ESP_ERR_TIMEOUT;
+        }
+        if (error != 0) {
+            return ESP_FAIL;
+        }
+        struct timespec now;
+        if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+            return ESP_FAIL;
+        }
+        if (now.tv_sec > deadline.tv_sec ||
+            (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    return ESP_OK;
+}
+
+esp_err_t receiver_udp_stop(uint32_t timeout_ms)
+{
+    pthread_mutex_lock(&api_lock);
+    esp_err_t rc = udp_stop_locked(timeout_ms);
+    pthread_mutex_unlock(&api_lock);
+    return rc;
 }
 
 esp_err_t receiver_udp_start(uint16_t port)
@@ -175,17 +244,18 @@ esp_err_t receiver_udp_start(uint16_t port)
     if (port == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    _lock_acquire(&api_lock);
-    if (active_socket >= 0) {
-        esp_err_t rc = active_port == port ? ESP_OK : ESP_ERR_INVALID_STATE;
-        _lock_release(&api_lock);
+    pthread_mutex_lock(&api_lock);
+    /* 复用停止接口的实现，并持同一把锁进入创建阶段，避免并发 start 插入停止后的空窗。 */
+    esp_err_t rc = udp_stop_locked(UDP_STOP_TIMEOUT_MS);
+    if (rc != ESP_OK) {
+        pthread_mutex_unlock(&api_lock);
         return rc;
     }
 
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
         ESP_LOGE(TAG, "socket failed; errno=%d", errno);
-        _lock_release(&api_lock);
+        pthread_mutex_unlock(&api_lock);
         return ESP_FAIL;
     }
     /* 防止 select 就绪后的瞬时状态变化使 recvfrom 再次阻塞。 */
@@ -193,7 +263,7 @@ esp_err_t receiver_udp_start(uint16_t port)
     if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
         ESP_LOGE(TAG, "Failed to set nonblocking UDP socket; errno=%d", errno);
         close(sock);
-        _lock_release(&api_lock);
+        pthread_mutex_unlock(&api_lock);
         return ESP_FAIL;
     }
     struct sockaddr_in local = {
@@ -204,7 +274,24 @@ esp_err_t receiver_udp_start(uint16_t port)
     if (bind(sock, (struct sockaddr *)&local, sizeof(local)) < 0) {
         ESP_LOGE(TAG, "bind failed; port=%u errno=%d", (unsigned)port, errno);
         close(sock);
-        _lock_release(&api_lock);
+        pthread_mutex_unlock(&api_lock);
+        return ESP_FAIL;
+    }
+    esp_vfs_eventfd_config_t eventfd_config = ESP_VFS_EVENTD_CONFIG_DEFAULT();
+    rc = esp_vfs_eventfd_register(&eventfd_config);
+    if (rc != ESP_OK && rc != ESP_ERR_INVALID_STATE) { /* 已注册时直接复用全局 VFS。 */
+        close(sock);
+        pthread_mutex_unlock(&api_lock);
+        return rc;
+    }
+    exit_event_fd = eventfd(0, 0);
+    if (exit_event_fd < 0 || exit_event_fd >= FD_SETSIZE || sock >= FD_SETSIZE) {
+        if (exit_event_fd >= 0) {
+            close(exit_event_fd);
+        }
+        exit_event_fd = -1;
+        close(sock);
+        pthread_mutex_unlock(&api_lock);
         return ESP_FAIL;
     }
     /* 发送任务只创建一次，接收任务异常退出后仍负责排空旧数据；重启接收时不重置下标。
@@ -214,8 +301,10 @@ esp_err_t receiver_udp_start(uint16_t port)
     if (udp_send_task_handle == NULL) {
         if (xTaskCreate(udp_send_task, "udp_cdc_send", UDP_SEND_TASK_STACK_SIZE, NULL,
                         6, &udp_send_task_handle) != pdPASS) {
+            close(exit_event_fd);
+            exit_event_fd = -1;
             close(sock);
-            _lock_release(&api_lock);
+            pthread_mutex_unlock(&api_lock);
             return ESP_ERR_NO_MEM;
         }
         sender_created = true;
@@ -227,13 +316,14 @@ esp_err_t receiver_udp_start(uint16_t port)
             vTaskDelete(udp_send_task_handle);
             udp_send_task_handle = NULL;
         }
+        close(exit_event_fd);
+        exit_event_fd = -1;
         close(sock);
-        _lock_release(&api_lock);
+        pthread_mutex_unlock(&api_lock);
         return ESP_ERR_NO_MEM;
     }
     active_socket = sock;
-    active_port = port;
     ESP_LOGI(TAG, "UDP receiver started; listening on 0.0.0.0:%u", (unsigned)port);
-    _lock_release(&api_lock);
+    pthread_mutex_unlock(&api_lock);
     return ESP_OK;
 }

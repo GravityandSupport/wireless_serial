@@ -9,6 +9,9 @@
 - 发送任务使用任务通知唤醒，一次唤醒排空全部待发数据；缓冲非空时持续发送/重试，
   不等待新 UDP 包触发。USB 忙或未就绪时保留队头槽位和已入队偏移，完成后才释放槽位。
 - 发送任务只创建一次；接收异常重启不清空旧缓冲，保证旧数据排在新数据前发送。
+- `receiver_udp_stop(timeout_ms)` 通过 eventfd 唤醒 select，并等待条件变量广播；
+  以 `active_socket == -1` 为退出完成依据。`receiver_udp_start` 先共用停止逻辑等待旧任务退出
+  （最多 1000 ms），失败不再启动；停止/重启仅涉及接收任务，发送任务与环形缓冲保留。
 - CDC 发送统一调用 `receiver_usb_send_cdc(data, length, timeout_ticks, queued)`，实现位于
   `receiver_usb.c`；总超时包含锁等待，0 为非阻塞尝试，`portMAX_DELAY` 为永久等待。
   真正错误立即返回，`queued` 返回已入队字节数；UDP 使用永久等待并保留进度处理错误重试。
