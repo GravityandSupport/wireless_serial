@@ -35,6 +35,20 @@
 /* 设备→PC：有设备成功接入 Wi-Fi，数据为该设备 MAC 地址（编码待明确）。 */
 #define RECEIVER_HID_SUB_WIFI_DEVICE_CONNECTED 0x02
 
+/* 主功能码：HID 控制 OTA 会话及流控，固件原始字节由 PC→设备 CDC 传输。 */
+#define RECEIVER_HID_FUNC_OTA 0x2010
+/* PC→设备：开始 OTA，无数据；设备准备好后通过 STATUS 授予 CDC 发送额度。 */
+#define RECEIVER_HID_SUB_OTA_START 0x01
+/* PC→设备：结束 OTA，4 字节大端固件总长度，不含任何 HID/CDC 封装。 */
+#define RECEIVER_HID_SUB_OTA_FINISH 0x02
+/* 设备→PC：3 字节，状态 1 字节 + 本次新增 CDC 额度 2 字节（大端）。 */
+#define RECEIVER_HID_SUB_OTA_STATUS 0x03
+#define RECEIVER_HID_OTA_READY 0x00   /* 设备→PC：可以发送，后两字节为本次新增额度。 */
+#define RECEIVER_HID_OTA_PAUSED 0x01  /* 设备→PC：正在写入，额度为零，PC 等待下一次 READY。 */
+#define RECEIVER_HID_OTA_SUCCESS 0x02 /* 设备→PC：校验通过并设置下次启动分区，额度为零，不自动重启。 */
+#define RECEIVER_HID_OTA_FAILED 0x03  /* 设备→PC：本轮失败，额度为零，需重新开始并从文件头发送。 */
+#define RECEIVER_HID_OTA_BUSY 0x04    /* 设备→PC：已有 OTA，拒绝重复开始；不改变原会话及额度。 */
+
 #define RECEIVER_HID_AP_AUTO_CREDENTIALS 0x00   /* 设备开机随机生成 SSID 和密码，各 8 字符。 */
 #define RECEIVER_HID_AP_CUSTOM_CREDENTIALS 0x01 /* 使用主机配置的自定义 SSID 和密码。 */
 

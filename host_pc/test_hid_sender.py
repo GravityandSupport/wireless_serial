@@ -3,8 +3,11 @@
 import contextlib
 import io
 import queue
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import hid_sender as hid
 
@@ -22,6 +25,154 @@ class HidProtocolTests(unittest.TestCase):
         hid.execute_command(self.device, "ble_scan")
         report = self.device.write.call_args.args[0]
         self.assertEqual(report, bytes.fromhex("00 aa 55 20 01 01 00") + bytes(58))
+
+    def test_ota_control_wire_bytes(self):
+        hid.execute_command(self.device, "ota_start")
+        self.assertEqual(self.device.write.call_args.args[0],
+                         bytes.fromhex("00 aa 55 20 10 01 00") + bytes(58))
+        hid.execute_command(self.device, "ota_finish 66051")
+        self.assertEqual(self.device.write.call_args.args[0],
+                         bytes.fromhex("00 aa 55 20 10 02 04 00 01 02 03") + bytes(54))
+
+    def test_ota_invalid_lengths_do_not_send(self):
+        for argument in ("", "0", "-1", "4294967296", "12.3", "abc"):
+            with self.subTest(argument=argument), self.assertRaises(ValueError):
+                hid.execute_command(self.device, "ota_finish " + argument)
+        self.device.write.assert_not_called()
+
+    def test_ota_credit_status(self):
+        report = hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_STATUS,
+                                  bytes.fromhex("00 10 00"))[1:]
+        hid.handle_received_report(report)
+        self.assertIn("新增 CDC 额度=4096 字节", self.output.getvalue())
+
+    def test_ota_write_command_preserves_windows_path(self):
+        with patch.object(hid, "ota_write") as upload:
+            hid.execute_command(self.device, 'ota_write COM12 "D:\\firmware dir\\接收端.bin"')
+            upload.assert_called_once_with(self.device, "COM12", "D:\\firmware dir\\接收端.bin")
+        for argument in ("", "COM5", 'COM5 "missing.bin', 'COM5 ""'):
+            with self.subTest(argument=argument), patch.object(hid, "ota_write") as upload:
+                with self.assertRaises(ValueError):
+                    hid.execute_command(self.device, "ota_write " + argument)
+                upload.assert_not_called()
+
+    def run_upload(self, payload, statuses, write_limit=37, write_error=None):
+        """真实运行上传循环；模拟设备逐窗授权，串口端断言每次写入均未超额度。"""
+        cdc = Mock()
+        serial_context = MagicMock()
+        serial_context.__enter__.return_value = cdc
+        serial_factory = Mock(return_value=serial_context)
+        replies = iter(statuses)
+        allowance = 0
+        submitted = bytearray()
+
+        def read_report(size, timeout):
+            nonlocal allowance
+            # 按实际 Python HID 绑定约束模拟，零超时会永久阻塞，不能伪装为立即返回。
+            self.assertGreater(timeout, 0, "Python hidapi 零超时可能阻塞，不能用于清空旧报告")
+            if timeout == hid.OTA_DRAIN_TIMEOUT_MS:
+                return b""  # START 前的旧报告已排空。
+            status = next(replies)
+            if status == "ble":
+                return hid.build_report(hid.HID_FUNC_BLE, hid.HID_SUB_BLE_SCAN, b"\x01")[1:]
+            code, credit = status
+            if code == hid.OTA_READY:
+                allowance += credit
+            return hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_STATUS,
+                                    bytes((code,)) + credit.to_bytes(2, "big"))[1:]
+
+        def write_data(data):
+            nonlocal allowance
+            self.assertLessEqual(len(data), allowance)
+            if write_error is not None:
+                raise write_error
+            written = min(len(data), write_limit)
+            submitted.extend(data[:written])
+            allowance -= written
+            return written
+
+        self.device.read.side_effect = read_report
+        cdc.write.side_effect = write_data
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "firmware.bin"
+            path.write_bytes(payload)
+            with patch.dict("sys.modules", {"serial": SimpleNamespace(Serial=serial_factory)}):
+                try:
+                    hid.ota_write(self.device, "COM12", str(path))
+                finally:
+                    # 包括异常路径都必须关闭本次打开的串口。
+                    if payload:
+                        serial_context.__exit__.assert_called_once()
+        return bytes(submitted), cdc, serial_factory
+
+    def test_ota_upload_windows_partial_writes_and_other_reports(self):
+        payload = bytes(range(256)) * 16 + b"tail\x00\xff"
+        submitted, cdc, factory = self.run_upload(payload, [
+            "ble", (hid.OTA_READY, 4096), (hid.OTA_PAUSED, 0),
+            (hid.OTA_READY, 4096), (hid.OTA_PAUSED, 0), (hid.OTA_SUCCESS, 0)])
+        self.assertEqual(submitted, payload)
+        self.assertGreater(cdc.write.call_count, 2)
+        self.assertEqual(factory.call_args.kwargs["write_timeout"], hid.OTA_SERIAL_WRITE_TIMEOUT)
+        frames = [hid.parse_report(call.args[0][1:]) for call in self.device.write.call_args_list]
+        self.assertEqual(frames, [(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_START, b""),
+                                 (hid.HID_FUNC_OTA, hid.HID_SUB_OTA_FINISH,
+                                  len(payload).to_bytes(4, "big"))])
+        self.assertIn("OTA 上传成功", self.output.getvalue())
+        self.assertIn("扫描完成", self.output.getvalue())
+
+    def test_ota_upload_short_tail_and_exact_window(self):
+        for size in (1, 17, 4096):
+            with self.subTest(size=size):
+                self.device.reset_mock()
+                statuses = [(hid.OTA_READY, 4096)]
+                if size == 4096:
+                    statuses += [(hid.OTA_PAUSED, 0), (hid.OTA_READY, 4096)]
+                statuses += [(hid.OTA_SUCCESS, 0)]
+                submitted, _, _ = self.run_upload(b"x" * size, statuses)
+                self.assertEqual(submitted, b"x" * size)
+
+    def test_ota_drain_uses_positive_timeout_and_start_is_sent(self):
+        self.run_upload(b"firmware", [(hid.OTA_READY, 4096), (hid.OTA_SUCCESS, 0)])
+        self.assertEqual(self.device.read.call_args_list[0].args,
+                         (hid.HID_REPORT_SIZE, hid.OTA_DRAIN_TIMEOUT_MS))
+        self.assertGreater(hid.OTA_DRAIN_TIMEOUT_MS, 0)
+        self.assertIn("开始命令已提交", self.output.getvalue())
+        first = hid.parse_report(self.device.write.call_args_list[0].args[0][1:])
+        self.assertEqual(first, (hid.HID_FUNC_OTA, hid.HID_SUB_OTA_START, b""))
+
+    def test_ota_upload_rejection_or_invalid_credit_sends_no_data(self):
+        for status in ((hid.OTA_BUSY, 0), (hid.OTA_FAILED, 0),
+                       (hid.OTA_READY, 0), (hid.OTA_READY, 4097), (hid.OTA_PAUSED, 1)):
+            with self.subTest(status=status):
+                self.device.reset_mock()
+                with self.assertRaises(RuntimeError):
+                    self.run_upload(b"firmware", [status])
+                self.assertEqual(self.device.write.call_count, 1)  # 只发送 START，不能提交 FINISH。
+
+    def test_ota_upload_failure_does_not_continue_next_window(self):
+        with self.assertRaises(RuntimeError):
+            self.run_upload(b"x" * 5000, [(hid.OTA_READY, 4096), (hid.OTA_FAILED, 0)])
+        self.assertEqual(self.device.write.call_count, 1)
+
+    def test_ota_upload_zero_write_or_exception_does_not_retry(self):
+        for limit, error in ((0, None), (37, OSError("write timeout"))):
+            with self.subTest(limit=limit, error=error):
+                self.device.reset_mock()
+                with self.assertRaises(OSError):
+                    self.run_upload(b"firmware", [(hid.OTA_READY, 4096)], limit, error)
+                self.assertEqual(self.device.write.call_count, 1)
+
+    def test_ota_empty_file_does_not_start(self):
+        with self.assertRaises(ValueError):
+            self.run_upload(b"", [])
+        self.device.write.assert_not_called()
+
+    def test_ota_status_timeout_is_bounded_by_clock(self):
+        self.device.read.return_value = []
+        with patch.object(hid.time, "monotonic", side_effect=[0, 0, hid.OTA_STATUS_TIMEOUT + 1]):
+            with self.assertRaises(TimeoutError):
+                hid.wait_ota_status(self.device)
+        self.device.read.assert_called_once()
 
     def test_connect_wire_bytes_preserve_address_order(self):
         hid.execute_command(self.device, "ble_connect 01:23:45:67:89:AB")

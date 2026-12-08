@@ -75,6 +75,7 @@ static void host_task(void *param)
 
 void app_main(void)
 {
+    printf("ota state: %d\n", 330);
     /* NVS 用于协议栈底层存储；发送设备列表本身只保存在 RAM 中。 */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {

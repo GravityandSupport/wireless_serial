@@ -20,5 +20,6 @@
 !/host_pc/test_hid_sender.py
 !/host_pc/README.md
 !/host_pc/requirements.txt
+!/receive/main/CMakeLists.txt
 
 receive/managed_components/*

@@ -71,6 +71,7 @@ typedef struct {
 
     bool dtr_state; /* USB CDC DTR 信号状态，true 表示主机已打开端口。 */
     bool rts_state; /* USB CDC RTS 信号状态，true 表示主机已准备接收数据。 */
+    bool ota_in_progress; /* OTA 准备/接收/写入/校验期间为 true；读写必须持系统状态锁。 */
 
 } system_state_t;
 

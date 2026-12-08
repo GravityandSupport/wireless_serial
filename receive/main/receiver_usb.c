@@ -8,6 +8,7 @@
 #include "tusb_cdc_acm.h"
 #include "receiver_events.h"
 #include "system_state.h"
+#include "receiver_ota.h"
 
 static const char *TAG = "receiver_usb";
 #define HID_RECEIVE_DATA_COUNT 6
@@ -253,6 +254,39 @@ static void hid_receive_task(void *arg)
                     break;
                 }
                 break;
+            case RECEIVER_HID_FUNC_OTA:
+                ESP_LOGI(TAG, "OTA HID dispatch: sub=0x%02X payload_length=%u",
+                         sub_function_code, (unsigned)data_length);
+                switch (sub_function_code) {
+                case RECEIVER_HID_SUB_OTA_START: {
+                    esp_err_t rc = data_length == 0 ? receiver_ota_start() : ESP_ERR_INVALID_ARG;
+                    ESP_LOGI(TAG, "OTA START dispatch returned: %s", esp_err_to_name(rc));
+                    if (rc != ESP_OK) {
+                        uint8_t reply[] = {rc == ESP_ERR_INVALID_STATE ? RECEIVER_HID_OTA_BUSY :
+                                           RECEIVER_HID_OTA_FAILED, 0, 0};
+                        esp_err_t reply_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
+                                              RECEIVER_HID_SUB_OTA_STATUS, reply, sizeof(reply));
+                        ESP_LOGW(TAG, "OTA START rejection reply: %s", esp_err_to_name(reply_rc));
+                    }
+                    break;
+                }
+                case RECEIVER_HID_SUB_OTA_FINISH:
+                    if (data_length != 4) {
+                        ESP_LOGW(TAG, "OTA finish requires 4-byte image size");
+                        break;
+                    }
+                    /* 按字节解码，避免未对齐访问及 CPU 字节序影响。 */
+                    if (receiver_ota_finish(((uint32_t)data[0] << 24) |
+                                            ((uint32_t)data[1] << 16) |
+                                            ((uint32_t)data[2] << 8) | data[3]) != ESP_OK) {
+                        ESP_LOGW(TAG, "OTA finish rejected");
+                    }
+                    break;
+                default:
+                    ESP_LOGW(TAG, "Unknown OTA command: 0x%02X", sub_function_code);
+                    break;
+                }
+                break;
             default:
                 ESP_LOGW(TAG, "Unknown HID command; function=0x%04X", (unsigned)function_code);
                 break;
@@ -334,6 +368,11 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     }
     portEXIT_CRITICAL(&hid_receive_lock);
     if (stored) {
+        if (bufsize >= RECEIVER_HID_HEADER_SIZE &&
+            (((uint16_t)buffer[2] << 8) | buffer[3]) == RECEIVER_HID_FUNC_OTA) {
+            ESP_LOGI(TAG, "OTA HID RX queued: report_length=%u sub=0x%02X payload_length=%u",
+                     (unsigned)bufsize, buffer[4], (unsigned)buffer[5]);
+        }
         xTaskNotifyGive(task);
     } else {
         ESP_LOGW(TAG, "HID RX dropped: buffer full or receive task unavailable");
@@ -345,10 +384,17 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
     (void)event;
     uint8_t buffer[64];
     size_t size;
-    /* Drain CDC data during verification so the receive FIFO cannot fill up. */
+    /* 回调只复制并唤醒任务，不能在 TinyUSB 任务里擦除/写入 Flash 或等待流控。 */
     while (tinyusb_cdcacm_read(itf, buffer, sizeof(buffer), &size) == ESP_OK && size > 0) {
+        system_state_lock();
+        bool ota = system_state_get()->ota_in_progress;
+        system_state_unlock();
+        if (ota) {
+            receiver_ota_receive(buffer, size);
+            continue;
+        }
         ESP_LOGI(TAG, "CDC RX: %u bytes", (unsigned)size);
-        ESP_LOG_BUFFER_HEXDUMP(TAG, buffer, size, ESP_LOG_INFO);
+        // ESP_LOG_BUFFER_HEXDUMP(TAG, buffer, size, ESP_LOG_INFO);
     }
 }
 
@@ -367,6 +413,7 @@ static void on_line_state_changed(int itf, cdcacm_event_t *event)
     system_state_unlock();
     /* 先保存最新状态并解锁，再投递事件；RTS 单独变化及重复 DTR 不触发此事件。 */
     if (dtr_changed) {
+        ESP_LOGI(TAG, "CDC line state changed: DTR=%d RTS=%d", dtr, rts);
         esp_err_t rc = receiver_events_post(RECEIVER_EVENT_CDC_DTR_RTS_CHANGED);
         if (rc != ESP_OK) {
             ESP_LOGW(TAG, "Failed to post CDC DTR/RTS change event; rc=%s", esp_err_to_name(rc));
@@ -382,6 +429,10 @@ static void on_line_coding_changed(int itf, cdcacm_event_t *event)
 
 esp_err_t receiver_usb_init(void)
 {
+    esp_err_t ota_rc = receiver_ota_init();
+    if (ota_rc != ESP_OK) {
+        return ota_rc;
+    }
     /* 必须在安装 USB 驱动前创建任务，确保首个 OUT 报告也能被通知处理。 */
     if (hid_receive_task_handle != NULL) {
         return ESP_ERR_INVALID_STATE;

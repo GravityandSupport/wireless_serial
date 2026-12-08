@@ -1,5 +1,18 @@
 # 项目记忆
 
+## 接收端 CDC OTA
+
+- `receiver_ota.c/.h` 实现独立写入任务；`system_state_t` 仅新增 `ota_in_progress`。
+- HID `2010/01` 无数据开始；`2010/02` 为 4 字节大端固件总长度的结束命令；
+  `2010/03` 上报状态 + 2 字节大端新增额度，状态 00 READY、01 PAUSED、02 SUCCESS、03 FAILED、04 BUSY。
+- 固定 4096 字节循环缓冲，PC 必须等 READY 后按额度发送 CDC，额度用尽立即停，
+  整窗写完才再授权；最后不足一窗用结束命令封口，不补零。HID 结束可以先于 CDC 尾包到达。
+- 写入非运行 OTA 分区，校验成功设置下次启动分区、发送 SUCCESS 后延迟 500 ms 自动重启；超额/错误或 30 秒空闲终止。
+  PC 工具 `ota_write <串口号> <xxx.bin>` 自动开始、按额度通过 CDC 上传、结束并等待校验；
+  使用 pyserial，部分写入续写后缀、异常不重发，HID/CDC 均在主线程；协议详见 docs/usb_hid_protocol.md。
+- Python `hidapi` 绑定 `device.read(size, 0)` 是无超时读取，不能用于排空旧报告；
+  OTA 开始前排空使用正数短超时（当前 1 ms），避免 PC 等回复、设备等 START 的相互等待。
+
 ## UDP 转发到 USB CDC
 
 - DTR 实际变化时，`on_line_state_changed` 保存 DTR/RTS 最新值后投递
