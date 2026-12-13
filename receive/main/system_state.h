@@ -41,7 +41,7 @@ typedef struct {
 
     bool ble_connected;    /* GAP 链路已建立，不代表服务发现成功。 */
     bool ble_connecting;   /* 请求已接受，建链或服务/特征发现尚未结束。 */
-    bool ble_gatt_ready;   /* 目标服务及全部六个特征发现成功，可以读写。 */
+    bool ble_gatt_ready;   /* 目标服务及全部七个特征及通用配置订阅发现成功，可以读写。 */
     int ble_connect_status; /* 最近一次连接/发现结果，使用 BLE_HS_* 错误码。 */
     ble_addr_t ble_mac;
 
@@ -56,6 +56,8 @@ typedef struct {
     uint16_t ble_port_handle;
     uint16_t ble_wifi_ssid_handle;
     uint16_t ble_wifi_password_handle;
+    uint16_t ble_config_handle; /* 通用配置读/写/indicate 特征值句柄。 */
+    uint16_t ble_config_cccd_handle; /* 通用配置订阅描述符，不能假定为 value_handle + 1。 */
 
     /* 自定义 Wi-Fi 配置，长度以字节计，额外一字节保存结尾 NUL；读写时持状态锁。 */
     char ssid[WIFI_SSID_MAX + 1];
@@ -70,7 +72,7 @@ typedef struct {
     uint16_t local_port;
 
     /* CDC→UDP 的目标 IPv4 文本（点分十进制，最多 15 字符 + NUL）和 UDP 端口；
-     * 当前由后续配置逻辑赋值，读取/写入时持有系统状态锁。 */
+     * 由通用 BLE 配置的二进制 IP/端口帧赋值，读取/写入时持有系统状态锁。 */
     char remote_ip[16];
     uint16_t remote_port;
 

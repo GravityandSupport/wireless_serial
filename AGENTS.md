@@ -18,7 +18,8 @@
 - CDC→UDP 使用 `receiver_udp.c` 内独立 10×64 字节环形队列，不与既有 UDP→CDC 队列共用；
   `cdc_rx` 将非 OTA 数据入队，满时丢新数据、不阻塞 USB 回调。`udp_send_task` 轮流服务两队列。
 - 远端地址来自 `system_state_t.remote_ip`（点分 IPv4 字符串）和 `remote_port`（主机序端口），
-  在 `receiver_udp_start` 快照到静态 `send_to`；协议详情见 `docs/usb_hid_protocol.md`。
+  在 `receiver_udp_start` 快照到静态 `send_to`，BLE 通用配置更新后由 bit 8 事件刷新；
+  协议详情见 `docs/usb_hid_protocol.md`。
 
 - DTR 实际变化时，`on_line_state_changed` 保存 DTR/RTS 最新值后投递
   `RECEIVER_EVENT_CDC_DTR_CHANGED`（bit 5）；RTS 单独变化不触发，重复事件可合并。
@@ -34,7 +35,8 @@
   （最多 1000 ms），失败不再启动；停止/重启仅涉及接收任务，发送任务与环形缓冲保留。
 - CDC 发送统一调用 `receiver_usb_send_cdc(data, length, timeout_ticks, queued)`，实现位于
   `receiver_usb.c`；总超时包含锁等待，0 为非阻塞尝试，`portMAX_DELAY` 为永久等待。
-  真正错误立即返回，`queued` 返回已入队字节数；UDP 使用永久等待并保留进度处理错误重试。
+  真正错误立即返回，`queued` 返回已入队字节数；UDP 使用 20 ms 有限等待并保留偏移重试，
+  确保 CDC 未就绪时 CDC→UDP 方向仍能运行。
 
 ## 代码编写偏好
 
@@ -77,3 +79,19 @@
   收发复用 `build_report`、`send_hid`、`parse_report`，接收分支集中在
   `handle_received_report`；HID 读写统一在主线程，后台线程仅负责控制台输入。
   地址按输入顺序原样发送，不反转、不附加类型，具体 BLE 地址编码仍待明确。
+
+## BLE 通用配置与发送端 UART 转发
+
+- 通用配置 UUID 尾号 `000006`，Read/Write/Indicate；接收端发现七个特征及 CCCD、
+  写 `02 00` 订阅成功后才就绪。公共协议在 `common/ble_config_protocol.h`。
+- 帧头 ASCII `BLE` + 功能码 1 字节 + 数据长度 1 字节 + 二进制数据。用户确认 IP、端口非 ASCII；
+  `02/04` 为 4 字节网络序 IPv4，`03/04` 为 4 字节大端端口整数，`01` 波特率暂不实现。
+- 发送端 STA 有 IP 且随机四位 UDP 端口 bind 成功后，先 IP 后端口，indication 确认后推进；
+  端点变化或重新订阅补发。接收端写 remote_ip/remote_port，以 bit 8 事件刷新 CDC→UDP 目标。
+- `transmit_uart.c/.h` 提供初始化/发送接口。app_main 先初始化 UDP 队列，再启动 UART。
+  参照 IDF v5.2.1 官方 `examples/system/select`；UART1 默认 GPIO17/16、115200 8N1，
+  可 menuconfig 调整；UART 和 UDP 接收均用 select，UART 关闭换行转换。
+- UART→UDP 10×64、UDP→UART 10×1024 独立队列与发送任务，另各有一条在途数据；
+  满时丢新数据，串口部分发送只续传后缀，超 1024 字节 UDP 整包丢弃，移除周期测试 UDP。
+- receiver_udp_start/stop 用 lifecycle_lock 串行，api_lock 保护 socket 生命周期和 sendto；
+  两方向轮流服务，CDC 有限等待且保留 offset，无进度让出 CPU，避免拖住另一方向或空转。

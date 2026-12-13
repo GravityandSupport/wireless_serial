@@ -59,8 +59,6 @@ static void send_wifi_credentials(const char *ssid, const char *pass)
     system_state_lock();
     const system_state_t *state = system_state_get();
     bool ready = state->ble_host_ready && state->ble_connected && state->ble_gatt_ready;
-    uint16_t connection = state->ble_conn_handle;
-    ble_addr_t address = state->ble_mac;
     uint16_t ssid_handle = state->ble_wifi_ssid_handle;
     uint16_t pass_handle = state->ble_wifi_password_handle;
     system_state_unlock();
@@ -112,7 +110,9 @@ static uint16_t ensure_local_port(void)
 {
     system_state_lock();
     system_state_t *state = system_state_get();
-    state->local_port = (uint16_t)(1000 + esp_random() % 9000);
+    if (state->local_port == 0) {
+        state->local_port = (uint16_t)(1000 + esp_random() % 9000);
+    }
     uint16_t port = state->local_port;
     system_state_unlock();
     return port;
@@ -167,8 +167,6 @@ static void handle_send_local_endpoint(void)
     system_state_lock();
     const system_state_t *state = system_state_get();
     bool ready = state->ble_host_ready && state->ble_connected && state->ble_gatt_ready;
-    uint16_t connection = state->ble_conn_handle;
-    ble_addr_t address = state->ble_mac;
     uint16_t ipv4_handle = state->ble_ipv4_handle;
     uint16_t port_handle = state->ble_port_handle;
     system_state_unlock();
@@ -287,6 +285,7 @@ static const struct {
     EventBits_t event;
     void (*handler)(void);
 } event_handlers[] = {
+    {RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT, receiver_udp_refresh_remote},
     {RECEIVER_EVENT_START_AP, handle_start_ap},
     {RECEIVER_EVENT_SEND_WIFI_CREDENTIALS, handle_send_wifi_credentials},
     {RECEIVER_EVENT_CDC_DTR_RTS_CHANGED, handle_cdc_dtr_rts_changed},

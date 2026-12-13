@@ -90,7 +90,8 @@ bootloader 或分区表。保留固定 64 字节 HID 报告，下面示例省略
 10 槽环形缓冲，并由 `udp_send_task` 通过 UDP `sendto` 转发至状态中的远端地址。
 此队列与既有 UDP→CDC 队列分开；发送任务轮流检查两个队列。CDC 队列满时丢弃新块，
 不阻塞 TinyUSB 回调。`system_state_t.remote_ip` 为点分十进制 IPv4 文本，
-`remote_port` 为主机序 16 位端口；`receiver_udp_start()` 将它们快照到静态 `send_to`。
+`remote_port` 为主机序 16 位端口；`receiver_udp_start()` 将它们快照到静态 `send_to`，
+BLE 通用配置更新后由事件任务调用 `receiver_udp_refresh_remote()` 刷新，无需重启监听。
 地址未配置或无效、端口为 0、UDP socket 未启动时，队头保留待重试；启动时打印目标值。
 
 ## 待明确的地址约定
@@ -191,3 +192,67 @@ esp_err_t rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_WIFI, RECEIVER_HID_SUB_WI
 接收子功能码 `01` 按扫描状态解释，`02` 显示原始 addr，
 `03` 按连接结果解释，不再根据数据长度猜测扫描状态与设备地址。
 详细命令及无需硬件的测试方法见 `host_pc/README.md`。
+
+## BLE 通用配置特征（2026-12-14）
+
+此协议用于接收端与发送端之间的 BLE GATT 通讯，与 USB HID 帧独立。
+既有服务新增 UUID `33333333-2222-2222-1111-111100000006`，支持 Read、Write Request、
+Indicate。接收端作为 GATT Client 发现、读取、写入和订阅；发送端作为 GATT Server 提供特征。
+CCCD 通过描述符发现取得，写入 `02 00` 订阅 indication；七个特征及订阅全部成功后才宣布 BLE 就绪。
+
+帧结构：`42 4C 45`（ASCII 帧头 BLE）+ 功能码 1 字节 + 数据长度 1 字节 + 二进制数据。
+长度只计算数据内容，一个 ATT 值为一帧，不补零、不含 NUL 终止符或校验和。
+接收时严格校验长度，拒绝缺失或多余字节。用户已确认 IP 和端口均为整数，**不是 ASCII 数字**。
+IPv4 使用网络顺序的四个地址字节；端口使用 4 字节无符号大端整数，沿用项目的业务整数序约定。
+原示例中 IP 长度 `0F` 不再使用，二进制 IPv4 实际长度为 `04`。
+
+| 方向 | 功能码 | 长度 | 数据含义 |
+| --- | --- | --- | --- |
+| 接收端→发送端 | `01` | `01` | 波特率映射，暂不启用、不实现；映射表待确定 |
+| 发送端→接收端 | `02` | `04` | STA 实际 IPv4，四个二进制地址字节 |
+| 发送端→接收端 | `03` | `04` | 发送端 UDP 监听端口，4 字节大端整数，随机值 1000..9999 |
+
+例如 `192.168.4.2:1234`：
+
+```text
+42 4C 45 02 04 C0 A8 04 02
+42 4C 45 03 04 00 00 04 D2
+```
+
+发送端在 STA 获取 IP 且 UDP socket 成功绑定后，先上报 IP，再上报端口。
+每帧获得 ATT indication 确认后才推进，提交失败重试；订阅晚于获取 IP 也会补发。
+端点改变或重新订阅时重新上报。ATT 确认是 BLE 传输确认，不是业务处理确认。
+接收端写入 `system_state_t.remote_ip/remote_port`，投递事件刷新 CDC→UDP 发送目标，
+不重启本地监听、不清空待发队列；新 IP 帧和 BLE 断连清除旧端口。
+原有 IPv4/端口两个文本特征继续用于接收端下发自身 AP 的 UDP 端点。
+
+通用特征读取返回最近写入或上报的完整帧，尚无值时返回 ATT 错误。
+通用写入只验证和保存帧，不执行未定义业务，不设置波特率。
+接收端提供 `receiver_config_read()` 和 `receiver_config_write()`。普通写入受 MTU-3 限制，
+不做长写拆分；两种已实现的上报都是 9 字节，默认 MTU 即可承载。
+
+### 发送端 UART 与 UDP 转发
+
+`transmit/main/transmit_uart.c/.h` 提供 `transmit_uart_init()` 与
+`transmit_uart_send(data, length, written)`，初始化由 `app_main()` 调用。
+驱动初始化与 select 接入参照 ESP-IDF v5.2.1 官方 `examples/system/select/main/select_example.c`。
+默认 UART1、115200、8N1、无流控，TX GPIO17、RX GPIO16，可在 menuconfig 的
+`Transmit UART Configuration` 中修改。需按实际板卡核对引脚，尤其是 Flash/PSRAM 占用。
+UART0 控制台独立保留；UART1 关闭 VFS 换行转换，CR、LF、NUL 等二进制字节保持原样。
+
+UART 接收任务用 select 等待 UART VFS fd；UDP 接收任务用 select 等待非阻塞 socket。
+UART→UDP 使用独立 10×64 字节队列，UDP→UART 使用独立 10×1024 字节队列，
+每个发送任务另持有一个正在处理的报文。队列满时丢新数据、不覆盖旧数据。
+两个方向由独立工作任务发送，断网或串口忙不会阻塞另一个方向的接收。
+UART 按实际读取结果（每次最多 64 字节）打包 UDP，不保留应用消息边界。
+单个 UDP 超过 1024 字节时整包丢弃；空报文忽略。串口部分发送只续发剩余后缀；
+UDP 提交失败保留队头并延时重试。UDP 本身不保证到达、顺序或去重，本次不增加可靠传输协议。
+发送端不再生成周期 UDP 测试文本；随机端口在成功绑定后才公布，重建时优先复用，冲突时重选。
+
+硬件验收：两端同时更新固件，核对两个 9 字节配置帧与实际 IP/监听端口一致；
+测试 PC CDC→接收端 UDP→发送端 UART，以及发送端 UART→UDP→接收端 CDC。
+覆盖断网、BLE 重连、缓冲满、超长 UDP、CR/LF/NUL 不变形和部分发送不重复。
+
+无需硬件的协议测试为 `tests/ble_config_protocol_test.c`，直接调用固件共用的组帧、
+校验和大端整数编解码函数，覆盖已知二进制帧、错误头、缺失/多余字节、0/255 字节数据
+以及含高位的 32 位整数。可用支持 C11 的主机编译器编译后运行；不代替上述硬件链路验收。

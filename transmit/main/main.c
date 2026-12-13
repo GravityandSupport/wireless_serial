@@ -21,6 +21,9 @@
 #include "esp_system.h"
 #include "nvs_flash.h"
 #include "wifi_station.h"
+#include "udp_sender.h"
+#include "transmit_uart.h"
+#include "transmit_config.h"
 /* 低功耗蓝牙协议栈、主机任务和 GAP 接口。 */
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -209,6 +212,7 @@ bleprph_gap_event(struct ble_gap_event *event, void *arg)
     struct ble_gap_conn_desc desc;
     int rc;
 
+    transmit_config_gap_event(event);
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         /* 连接尝试结束：status 为 0 表示成功，成功后读取并打印连接信息。 */
@@ -495,6 +499,9 @@ app_main(void)
 
     /* 异步连接另一块 ESP32 的热点，不阻塞后续 BLE 初始化。 */
     receiver_wifi_start();
+    /* 先建立队列，再启动 UART 生产者；BLE 配网前完成转发初始化。 */
+    ESP_ERROR_CHECK(udp_sender_init());
+    ESP_ERROR_CHECK(transmit_uart_init());
 
     /* 初始化蓝牙控制器与 NimBLE；启动任务后异步等待主机同步完成。 */
     ret = nimble_port_init();

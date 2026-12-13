@@ -27,9 +27,11 @@ static const char *TAG = "receiver_udp";
 typedef struct {
     uint8_t data[RECEIVER_UDP_BUFFER_SIZE];
     size_t length;
+    size_t offset; /* UDP→CDC 已入队数量，错误/超时后只继续发送后缀。 */
     bool use; /* true：待发送或发送中；仅发送完成后释放，不能被接收任务覆盖。 */
 } udp_receive_data_context_t;
 
+static pthread_mutex_t lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t api_lock = PTHREAD_MUTEX_INITIALIZER;
 static TaskContext_t *udp_receive_context;
 static int active_socket = -1;
@@ -65,6 +67,7 @@ static bool udp_buffer_push(const uint8_t *data, size_t length)
     if (!entry->use) {
         memcpy(entry->data, data, length);
         entry->length = length;
+        entry->offset = 0;
         entry->use = true;
         udp_write_index = (udp_write_index + 1) % UDP_RECEIVE_DATA_COUNT;
         stored = true;
@@ -101,101 +104,87 @@ bool receiver_udp_send_cdc(const uint8_t *data, size_t length)
     return stored;
 }
 
-/* 队列写下标之前的槽位严格按环形顺序推进；只允许发送任务释放队头。 */
-static bool udp_send_cdc_queue(void)
+void receiver_udp_refresh_remote(void)
 {
+    char ip[16];
+    uint16_t port;
+    system_state_lock();
+    memcpy(ip, system_state_get()->remote_ip, sizeof(ip));
+    port = system_state_get()->remote_port;
+    system_state_unlock();
+    ip[sizeof(ip) - 1] = 0;
+    struct sockaddr_in destination = {.sin_family = AF_INET, .sin_port = htons(port)};
+    if (!ip[0] || inet_pton(AF_INET, ip, &destination.sin_addr) != 1)
+        destination.sin_addr.s_addr = 0;
     pthread_mutex_lock(&api_lock);
-    int sock = active_socket;
-    struct sockaddr_in destination = send_to;
+    send_to = destination;
     pthread_mutex_unlock(&api_lock);
-    for (;;) {
+    if (udp_send_task_handle) xTaskNotifyGive(udp_send_task_handle);
+}
+
+/* 每轮每个方向最多服务一个槽位，避免其中一方长期占用发送任务。 */
+static int udp_send_cdc_queue(void)
+{
+    portENTER_CRITICAL(&cdc_udp_lock);
+    cdc_udp_slot_t *entry = &cdc_udp_queue[cdc_udp_read_index];
+    bool pending = entry->use;
+    portEXIT_CRITICAL(&cdc_udp_lock);
+    if (!pending) return 0;
+    /* socket 关闭也由 api_lock 保护，防止复制 fd 后它被关闭并复用给别的文件。 */
+    pthread_mutex_lock(&api_lock);
+    ssize_t sent = -1;
+    if (active_socket >= 0 && send_to.sin_addr.s_addr && send_to.sin_port)
+        sent = sendto(active_socket, entry->data, entry->length, 0,
+                       (struct sockaddr *)&send_to, sizeof(send_to));
+    pthread_mutex_unlock(&api_lock);
+    bool completed = sent == (ssize_t)entry->length;
+    if (completed) {
         portENTER_CRITICAL(&cdc_udp_lock);
-        cdc_udp_slot_t *entry = &cdc_udp_queue[cdc_udp_read_index];
-        if (!entry->use) {
-            portEXIT_CRITICAL(&cdc_udp_lock);
-            return false;
-        }
-        size_t length = entry->length;
-        portEXIT_CRITICAL(&cdc_udp_lock);
-
-        ssize_t sent = -1;
-        int send_error = 0;
-        if (sock >= 0 && destination.sin_addr.s_addr != 0 && destination.sin_port != 0) {
-            sent = sendto(sock, entry->data, length, 0,
-                          (const struct sockaddr *)&destination, sizeof(destination));
-            if (sent < 0) {
-                send_error = errno;
-            }
-        }
-
-        if (sent != (ssize_t)length) {
-            if (sock < 0) {
-                ESP_LOGW(TAG, "CDC-to-UDP pending: UDP socket is not started");
-            } else if (destination.sin_addr.s_addr == 0 || destination.sin_port == 0) {
-                ESP_LOGW(TAG, "CDC-to-UDP pending: remote IP/port is not configured");
-            } else {
-                ESP_LOGW(TAG, "CDC-to-UDP sendto failed; errno=%d", send_error);
-            }
-            return false; /* 保留队头，等待下一次 start 或后续通知后重试。 */
-        }
-
-        portENTER_CRITICAL(&cdc_udp_lock);
-        entry->use = false;
-        entry->length = 0;
+        entry->use = false; entry->length = 0;
         cdc_udp_read_index = (cdc_udp_read_index + 1) % RECEIVER_UDP_CDC_SLOT_COUNT;
         portEXIT_CRITICAL(&cdc_udp_lock);
     }
-    return true;
+    return completed ? 2 : 1;
 }
 
 static void udp_send_task(void *arg)
 {
-    (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        /* 通知只负责唤醒，不作为数据数量：一次唤醒必须持续处理到环形缓冲为空。
-         * 检查为空与下一次等待之间到达的通知会被保留，不会丢失唤醒。
-         */
         for (;;) {
+            bool pending = false;
+            bool progressed = false;
             for (size_t attempt = 0; attempt < 2; ++attempt) {
                 size_t queue_id = (udp_send_next_queue + attempt) % 2;
-                if (queue_id == 0) {
+                if (queue_id == 1) {
+                    int result = udp_send_cdc_queue();
+                    pending |= result != 0;
+                    progressed |= result == 2;
+                    continue;
+                }
+                portENTER_CRITICAL(&udp_buffer_lock);
+                udp_receive_data_context_t *entry = &udp_receive_data[udp_read_index];
+                bool used = entry->use;
+                portEXIT_CRITICAL(&udp_buffer_lock);
+                if (!used) continue;
+                pending = true;
+                size_t queued = 0;
+                /* 有限等待让 CDC 未就绪时另一方向仍可发送；保留偏移，重试不重复数据。 */
+                receiver_usb_send_cdc(entry->data + entry->offset, entry->length - entry->offset,
+                                       pdMS_TO_TICKS(20), &queued);
+                entry->offset += queued;
+                progressed |= queued != 0;
+                if (entry->offset == entry->length) {
                     portENTER_CRITICAL(&udp_buffer_lock);
-                    udp_receive_data_context_t *entry = &udp_receive_data[udp_read_index];
-                    if (entry->use) {
-                        size_t length = entry->length;
-                        portEXIT_CRITICAL(&udp_buffer_lock);
-                        /* 保留原 UDP→CDC 的阻塞重试语义，不丢弃旧方向的数据。 */
-                        esp_err_t last_error = ESP_OK;
-                        for (;;) {
-                            esp_err_t rc = receiver_usb_send_cdc(entry->data, length,
-                                                                portMAX_DELAY, NULL);
-                            if (rc == ESP_OK) {
-                                break;
-                            }
-                            if (rc != last_error) {
-                                ESP_LOGW(TAG, "CDC send paused; rc=%s", esp_err_to_name(rc));
-                            }
-                            last_error = rc;
-                        }
-                        portENTER_CRITICAL(&udp_buffer_lock);
-                        entry->use = false;
-                        entry->length = 0;
-                        udp_read_index = (udp_read_index + 1) % UDP_RECEIVE_DATA_COUNT;
-                        portEXIT_CRITICAL(&udp_buffer_lock);
-                    } else {
-                        portEXIT_CRITICAL(&udp_buffer_lock);
-                    }
-                } else {
-                    portENTER_CRITICAL(&cdc_udp_lock);
-                    bool has_data = cdc_udp_queue[cdc_udp_read_index].use;
-                    portEXIT_CRITICAL(&cdc_udp_lock);
-                    if (has_data) {
-                        udp_send_cdc_queue();
-                    }
+                    entry->use = false; entry->length = 0; entry->offset = 0;
+                    udp_read_index = (udp_read_index + 1) % UDP_RECEIVE_DATA_COUNT;
+                    portEXIT_CRITICAL(&udp_buffer_lock);
                 }
             }
             udp_send_next_queue = (udp_send_next_queue + 1) % 2;
+            if (!pending) break;
+            /* 非空持续重试；让出 CPU，避免断网/USB 忙时空转触发看门狗。 */
+            if (!progressed) vTaskDelay(1);
         }
     }
 }
@@ -327,7 +316,7 @@ unlock:
     return rc;
 }
 
-esp_err_t receiver_udp_start(uint16_t port)
+static esp_err_t udp_start_locked(uint16_t port)
 {
     if (port == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -337,7 +326,7 @@ esp_err_t receiver_udp_start(uint16_t port)
     int wake_fd = -1;
     esp_err_t rc = udp_stop_locked(UDP_STOP_TIMEOUT_MS);
     if (rc != ESP_OK) {
-        goto unlock;
+        return rc;
     }
     pthread_mutex_lock(&api_lock);
 
@@ -433,5 +422,21 @@ cleanup:
     }
 unlock:
     pthread_mutex_unlock(&api_lock);
+    return rc;
+}
+
+esp_err_t receiver_udp_stop(uint32_t timeout_ms)
+{
+    pthread_mutex_lock(&lifecycle_lock);
+    esp_err_t rc = udp_stop_locked(timeout_ms);
+    pthread_mutex_unlock(&lifecycle_lock);
+    return rc;
+}
+
+esp_err_t receiver_udp_start(uint16_t port)
+{
+    pthread_mutex_lock(&lifecycle_lock);
+    esp_err_t rc = udp_start_locked(port);
+    pthread_mutex_unlock(&lifecycle_lock);
     return rc;
 }

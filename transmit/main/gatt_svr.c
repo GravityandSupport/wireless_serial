@@ -31,6 +31,7 @@
 #include "bleprph.h"
 #include "wifi_station.h"
 #include "udp_sender.h"
+#include "transmit_config.h"
 
 static const char *TAG = "gatt_svr";
 
@@ -55,6 +56,7 @@ static char gatt_svr_port[6] = "0";
  * Port:        33333333-2222-2222-1111-111100000003
  * Wi-Fi SSID:  33333333-2222-2222-1111-111100000004 (write only)
  * Wi-Fi pass:  33333333-2222-2222-1111-111100000005 (write only)
+ * 通用配置:    33333333-2222-2222-1111-111100000006 (read/write/indicate)
  */
 static const ble_uuid128_t gatt_svr_mac_uuid =
     BLE_UUID128_INIT(0x00, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11,
@@ -74,6 +76,8 @@ static const ble_uuid128_t gatt_svr_wifi_ssid_uuid =
 static const ble_uuid128_t gatt_svr_wifi_password_uuid =
     BLE_UUID128_INIT(0x05, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11,
                      0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33);
+
+static const ble_uuid128_t gatt_svr_config_uuid = BLE_CONFIG_UUID_INIT;
 
 static int gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
                            struct ble_gatt_access_ctxt *ctxt, void *arg);
@@ -112,6 +116,12 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
                 .uuid = &gatt_svr_wifi_password_uuid.u,
                 .access_cb = gatt_svc_access,
                 .flags = BLE_GATT_CHR_F_WRITE,
+            },
+            {
+                .uuid = &gatt_svr_config_uuid.u,
+                .access_cb = transmit_config_access,
+                .val_handle = &transmit_config_handle,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_INDICATE,
             },
             { 0 },
         },
@@ -279,7 +289,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             if (!gatt_svr_valid_port(text)) {
                 return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
             }
-            /* 测试阶段：端口最后写入，使用之前收到的 IPv4 启动持续发送。 */
+            /* 接收端端口最后写入；更新 UART→UDP 目标，不再生成测试报文。 */
             esp_err_t err = udp_sender_start(gatt_svr_ipv4, (uint16_t)strtoul(text, NULL, 10));
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Failed to start UDP sender; rc=%s", esp_err_to_name(err));
@@ -345,6 +355,7 @@ gatt_svr_init(void)
     }
     snprintf(gatt_svr_mac, sizeof(gatt_svr_mac), MACSTR, MAC2STR(mac));
 
+    transmit_config_init();
     ble_svc_gap_init();
     ble_svc_gatt_init();
     ble_svc_ans_init();

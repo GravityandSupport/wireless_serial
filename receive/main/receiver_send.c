@@ -94,7 +94,8 @@ static int submit_write(uint16_t value_handle, const void *data, uint16_t length
     } else if (value_handle != state->ble_ipv4_handle &&
                value_handle != state->ble_port_handle &&
                value_handle != state->ble_wifi_ssid_handle &&
-               value_handle != state->ble_wifi_password_handle) {
+               value_handle != state->ble_wifi_password_handle &&
+               value_handle != state->ble_config_handle) {
         rc = BLE_HS_ENOENT;
     }
     system_state_unlock();

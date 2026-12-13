@@ -23,3 +23,7 @@
 !/receive/main/CMakeLists.txt
 
 receive/managed_components/*
+
+# 发送端转发组件与 UART menuconfig 配置必须随代码保存。
+!/transmit/main/CMakeLists.txt
+!/transmit/main/Kconfig.projbuild

@@ -9,13 +9,14 @@
 #include "receiver_events.h"
 #include "receiver_usb.h"
 #include "host/ble_att.h"
+#include "receiver_config.h"
 
 static const char *TAG = "receiver_connect";
 /* 与 transmit/main/gatt_svr.c 的 gatt_svr_svc_uuid 保持一致。 */
 static const ble_uuid128_t service_uuid = BLE_UUID128_INIT(
     0x81, 0x7d, 0x20, 0xb4, 0x91, 0x63, 0x46, 0xa2,
     0x9e, 0x70, 0xa1, 0x65, 0x01, 0x00, 0x55, 0x57);
-/* 顺序：MAC、设备类型、IPv4、端口、SSID、密码。 */
+/* 顺序：MAC、设备类型、IPv4、端口、SSID、密码、通用配置。 */
 static const ble_uuid128_t characteristic_uuids[] = {
     BLE_UUID128_INIT(0x00, 0, 0, 0, 0x11, 0x11, 0x11, 0x11,
                      0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33),
@@ -29,6 +30,7 @@ static const ble_uuid128_t characteristic_uuids[] = {
                      0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33),
     BLE_UUID128_INIT(0x05, 0, 0, 0, 0x11, 0x11, 0x11, 0x11,
                      0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33),
+    BLE_CONFIG_UUID_INIT,
 };
 
 static struct ble_npl_event connect_event;
@@ -93,6 +95,51 @@ static void finish_request(int status, uint32_t token)
     }
 }
 
+/* 只有订阅写入成功才宣布 BLE 就绪，避免 STA 抢先连网导致首轮端点丢失。 */
+static void complete_discovery(uint16_t handle, int status, void *arg)
+{
+    finish_request(status, (uint32_t)(uintptr_t)arg);
+    send_connection_status(status == 0 ? RECEIVER_HID_CONNECT_SUCCESS : RECEIVER_HID_CONNECT_MISMATCH);
+    if (status != 0) ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+}
+
+static int config_subscribed(uint16_t handle, const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg)
+{
+    system_state_lock();
+    bool valid = discovery_valid_locked(handle, arg);
+    system_state_unlock();
+    if (valid) complete_discovery(handle, error->status, arg);
+    return 0;
+}
+
+static int config_descriptor_found(uint16_t handle, const struct ble_gatt_error *error,
+                                   uint16_t value_handle, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    system_state_lock();
+    if (!discovery_valid_locked(handle, arg)) { system_state_unlock(); return 0; }
+    system_state_t *state = system_state_get();
+    if (error->status == 0) {
+        if (dsc && value_handle == state->ble_config_handle &&
+            ble_uuid_u16(&dsc->uuid.u) == BLE_GATT_DSC_CLT_CFG_UUID16)
+            state->ble_config_cccd_handle = dsc->handle;
+        system_state_unlock();
+        return 0;
+    }
+    uint16_t cccd = state->ble_config_cccd_handle;
+    system_state_unlock();
+    int status = error->status;
+    if (status == BLE_HS_EDONE && cccd != 0) {
+        /* CCCD 按 ATT 规范为小端；0x0002 开启 indication。业务端口仍使用大端。 */
+        const uint8_t enable[] = {2, 0};
+        int rc = ble_gattc_write_flat(handle, cccd, enable, sizeof(enable), config_subscribed, arg);
+        if (rc != 0) complete_discovery(handle, rc, arg);
+    } else {
+        complete_discovery(handle, status == BLE_HS_EDONE ? BLE_HS_ENOENT : status, arg);
+    }
+    return 0;
+}
+
 static int characteristic_found(uint16_t handle, const struct ble_gatt_error *error,
                                 const struct ble_gatt_chr *chr, void *arg)
 {
@@ -106,6 +153,7 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
         &state->ble_mac_handle, &state->ble_device_type_handle,
         &state->ble_ipv4_handle, &state->ble_port_handle,
         &state->ble_wifi_ssid_handle, &state->ble_wifi_password_handle,
+        &state->ble_config_handle,
     };
     /* 既验证 UUID，也验证发送端声明的读写能力。 */
     const uint8_t properties[] = {
@@ -113,10 +161,11 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
         BLE_GATT_CHR_PROP_READ | BLE_GATT_CHR_PROP_WRITE,
         BLE_GATT_CHR_PROP_READ | BLE_GATT_CHR_PROP_WRITE,
         BLE_GATT_CHR_PROP_WRITE, BLE_GATT_CHR_PROP_WRITE,
+        BLE_GATT_CHR_PROP_READ | BLE_GATT_CHR_PROP_WRITE | BLE_GATT_CHR_PROP_INDICATE,
     };
     if (error->status == 0) {
         if (chr != NULL) {
-            for (size_t i = 0; i < 6; ++i) {
+            for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i) {
                 if (ble_uuid_cmp(&chr->uuid.u, &characteristic_uuids[i].u) == 0 &&
                     (chr->properties & properties[i]) == properties[i]) {
                     *handles[i] = chr->val_handle;
@@ -130,28 +179,29 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
     int status = error->status;
     if (status == BLE_HS_EDONE) {
         status = 0;
-        for (size_t i = 0; i < 6; ++i) {
+        for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i) {
             if (*handles[i] == 0) {
                 status = BLE_HS_ENOENT;
                 break;
             }
         }
         if (status == 0) {
-            ESP_LOGI(TAG, "All six characteristics discovered");
+            ESP_LOGI(TAG, "All seven characteristics discovered");
         } else {
             ESP_LOGW(TAG, "Some characteristics not found; status=%d", status);
         }
     }
     system_state_unlock();
-    finish_request(status, (uint32_t)(uintptr_t)arg);
-    if (status == 0){
-        send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
+    if (status == 0) {
+        system_state_lock();
+        uint16_t value_handle = system_state_get()->ble_config_handle;
+        uint16_t end_handle = system_state_get()->ble_service_end_handle;
+        system_state_unlock();
+        /* 通用配置位于服务最后；实际发现 CCCD，不依赖描述符与值句柄的相对偏移。 */
+        int rc = ble_gattc_disc_all_dscs(handle, value_handle, end_handle, config_descriptor_found, arg);
+        if (rc != 0) complete_discovery(handle, rc, arg);
     } else {
-        send_connection_status(RECEIVER_HID_CONNECT_MISMATCH);
-        int rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
-        if (rc != 0) {
-            ESP_LOGW(TAG, "Failed to terminate incomplete BLE connection; rc=%d", rc);
-        }
+        complete_discovery(handle, status, arg);
     }
     return 0;
 }
@@ -193,6 +243,15 @@ static int service_found(uint16_t handle, const struct ble_gatt_error *error,
 
 static int connection_gap_event(struct ble_gap_event *event, void *arg)
 {
+    if (event->type == BLE_GAP_EVENT_NOTIFY_RX) {
+        system_state_lock();
+        const system_state_t *state = system_state_get();
+        bool current = state->ble_connected && state->ble_conn_handle == event->notify_rx.conn_handle &&
+                       state->ble_config_handle == event->notify_rx.attr_handle;
+        system_state_unlock();
+        if (current) receiver_config_receive(event->notify_rx.conn_handle, event->notify_rx.om);
+        return 0;
+    }
     if (event->type == BLE_GAP_EVENT_CONNECT) {
         if (event->connect.status != 0) {
             finish_request(event->connect.status, (uint32_t)(uintptr_t)arg);
@@ -224,6 +283,7 @@ static int connection_gap_event(struct ble_gap_event *event, void *arg)
         system_state_unlock();
         if (current) {
             finish_request(BLE_HS_ENOTCONN, (uint32_t)(uintptr_t)arg);
+            receiver_events_post(RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT);
             send_connection_status(RECEIVER_HID_CONNECT_DISCONNECTED);
         }
     }
@@ -248,7 +308,7 @@ static void start_connect(struct ble_npl_event *event)
                              connection_gap_event, NULL);
     }
     if (rc != 0) {
-        finish_request(rc, (void*)NULL);
+        finish_request(rc, 0);
     }
 }
 
@@ -328,5 +388,6 @@ void receiver_connect_on_reset(void)
     memset(&state->ble_mac, 0, sizeof(state->ble_mac));
     state->ble_connect_status = BLE_HS_ENOTSYNCED;
     system_state_unlock();
-    finish_request(BLE_HS_ENOTSYNCED, (void*)NULL);
+    receiver_events_post(RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT);
+    finish_request(BLE_HS_ENOTSYNCED, 0);
 }

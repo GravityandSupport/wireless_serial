@@ -39,6 +39,9 @@ extern "C" {
 /* 读取 Wi-Fi 驱动当前 AP 配置，通过 BLE 下发实际 SSID 和密码；不读取待应用的自定义值。 */
 #define RECEIVER_EVENT_SEND_WIFI_CREDENTIALS ((EventBits_t)1U << 7)
 
+/* BLE 端点变化后刷新 CDC→UDP 目标；不重启本地监听，不清空已有队列。 */
+#define RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT ((EventBits_t)1U << 8)
+
 /* 在 system_state_init 之后、启动事件生产者之前调用，仅用于启动初始化。
  * 创建共享事件组和处理任务，重复初始化无操作。
  */

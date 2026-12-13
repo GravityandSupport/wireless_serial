@@ -41,6 +41,9 @@ esp_err_t receiver_udp_start(uint16_t port);
 /* TinyUSB CDC 回调中调用：复制非 OTA 数据到独立 10×64 字节队列并唤醒 UDP 发送任务。
  * 不阻塞、不覆盖旧数据；队列满、发送任务未启动或长度异常时丢弃并返回 false。
  */
+/* 事件任务从系统状态复制最新 BLE 端点，更新发送目标并唤醒待发队列。 */
+void receiver_udp_refresh_remote(void);
+
 bool receiver_udp_send_cdc(const uint8_t *data, size_t length);
 
 #ifdef __cplusplus

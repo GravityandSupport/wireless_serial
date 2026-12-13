@@ -65,5 +65,10 @@ void system_state_clear_ble_handles_locked(void)
     state.ble_port_handle = 0;
     state.ble_wifi_ssid_handle = 0;
     state.ble_wifi_password_handle = 0;
+    state.ble_config_handle = 0;
+    state.ble_config_cccd_handle = 0;
+    /* 新连接必须重新收齐端点，避免沿用上一台发送端的 IP/端口。 */
+    state.remote_ip[0] = 0;
+    state.remote_port = 0;
     state.ble_gatt_ready = false;
 }
