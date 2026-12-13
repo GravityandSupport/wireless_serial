@@ -18,6 +18,8 @@ static system_state_t state = {
     .pass = "",
     .use_custom_wifi_credentials = false,
     .local_port = 0,
+    .remote_ip = "",
+    .remote_port = 0,
 };
 static SemaphoreHandle_t state_mutex;
 

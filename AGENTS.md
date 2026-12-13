@@ -15,6 +15,11 @@
 
 ## UDP 转发到 USB CDC
 
+- CDC→UDP 使用 `receiver_udp.c` 内独立 10×64 字节环形队列，不与既有 UDP→CDC 队列共用；
+  `cdc_rx` 将非 OTA 数据入队，满时丢新数据、不阻塞 USB 回调。`udp_send_task` 轮流服务两队列。
+- 远端地址来自 `system_state_t.remote_ip`（点分 IPv4 字符串）和 `remote_port`（主机序端口），
+  在 `receiver_udp_start` 快照到静态 `send_to`；协议详情见 `docs/usb_hid_protocol.md`。
+
 - DTR 实际变化时，`on_line_state_changed` 保存 DTR/RTS 最新值后投递
   `RECEIVER_EVENT_CDC_DTR_CHANGED`（bit 5）；RTS 单独变化不触发，重复事件可合并。
 - `receiver_udp.c` 使用独立接收、发送任务和 `UDP_RECEIVE_DATA_COUNT`（当前 10）槽环形缓冲。
@@ -22,8 +27,10 @@
 - 发送任务使用任务通知唤醒，一次唤醒排空全部待发数据；缓冲非空时持续发送/重试，
   不等待新 UDP 包触发。USB 忙或未就绪时保留队头槽位和已入队偏移，完成后才释放槽位。
 - 发送任务只创建一次；接收异常重启不清空旧缓冲，保证旧数据排在新数据前发送。
-- `receiver_udp_stop(timeout_ms)` 通过 eventfd 唤醒 select，并等待条件变量广播；
-  以 `active_socket == -1` 为退出完成依据。`receiver_udp_start` 先共用停止逻辑等待旧任务退出
+- UDP 接收任务通过根目录 task_manager 管理：Task_Create 创建，Task_RequestStop 配合
+  eventfd 唤醒 select，Task_Join 确认退出后 Task_Destroy；接收函数清理 socket 后返回。
+  lifecycle_lock 串行化 start/stop，Join 时释放 api_lock，避免退出清理死锁。
+- receiver_udp_stop 超时保留管理上下文，后续 stop/start 再等待回收，不强制删除任务。`receiver_udp_start` 先共用停止逻辑等待旧任务退出
   （最多 1000 ms），失败不再启动；停止/重启仅涉及接收任务，发送任务与环形缓冲保留。
 - CDC 发送统一调用 `receiver_usb_send_cdc(data, length, timeout_ticks, queued)`，实现位于
   `receiver_usb.c`；总超时包含锁等待，0 为非阻塞尝试，`portMAX_DELAY` 为永久等待。

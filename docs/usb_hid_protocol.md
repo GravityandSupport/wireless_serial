@@ -84,6 +84,15 @@ bootloader 或分区表。保留固定 64 字节 HID 报告，下面示例省略
   45 秒 HID 状态等待超时。HID 与 CDC 均由主线程操作，上传期间其他交互命令排队。
   `ota_start`、`ota_finish <十进制固件字节数>` 和状态/额度显示保留用于手动调试。
 
+## CDC 数据经 UDP 转发
+
+接收端 CDC 收到非 OTA 数据后，按 CDC 当前读取到的最多 64 字节块写入独立的
+10 槽环形缓冲，并由 `udp_send_task` 通过 UDP `sendto` 转发至状态中的远端地址。
+此队列与既有 UDP→CDC 队列分开；发送任务轮流检查两个队列。CDC 队列满时丢弃新块，
+不阻塞 TinyUSB 回调。`system_state_t.remote_ip` 为点分十进制 IPv4 文本，
+`remote_port` 为主机序 16 位端口；`receiver_udp_start()` 将它们快照到静态 `send_to`。
+地址未配置或无效、端口为 0、UDP socket 未启动时，队头保留待重试；启动时打印目标值。
+
 ## 待明确的地址约定
 
 - 用户已更正扫描结果子功能码为 `02`、连接结果子功能码为 `03`。

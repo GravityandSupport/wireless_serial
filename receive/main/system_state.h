@@ -69,6 +69,11 @@ typedef struct {
      */
     uint16_t local_port;
 
+    /* CDC→UDP 的目标 IPv4 文本（点分十进制，最多 15 字符 + NUL）和 UDP 端口；
+     * 当前由后续配置逻辑赋值，读取/写入时持有系统状态锁。 */
+    char remote_ip[16];
+    uint16_t remote_port;
+
     bool dtr_state; /* USB CDC DTR 信号状态，true 表示主机已打开端口。 */
     bool rts_state; /* USB CDC RTS 信号状态，true 表示主机已准备接收数据。 */
     bool ota_in_progress; /* OTA 准备/接收/写入/校验期间为 true；读写必须持系统状态锁。 */

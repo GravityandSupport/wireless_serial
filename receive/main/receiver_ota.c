@@ -212,7 +212,7 @@ static void ota_write_task(void *arg)
         } else if (allowance == 0 || complete) {
             /* 额度耗尽后 PC 必须停止；最后一窗可由结束命令提前封口。
              * 写入成功前不释放缓冲，Flash 失败时也不会覆盖尚未写入的数据。 */
-            if (count != 0) {
+            if (count != 0) { // 缓冲区内有的字节数
                 ESP_LOGI(TAG, "Flash write begin: bytes=%u received=%" PRIu32,
                          (unsigned)count, received);
                 rc = send_status(RECEIVER_HID_OTA_PAUSED, 0);

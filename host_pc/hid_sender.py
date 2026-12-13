@@ -150,7 +150,8 @@ def handle_received_report(report):
             message = f"OTA 状态无效，期望 3 字节：{data.hex(' ')}"
     else:
         message = f"未知主功能：{data.hex(' ')}"
-    print(f"{prefix} {message}", flush=True)
+    if data[0] != OTA_READY and data[0] != OTA_PAUSED and data[0] != OTA_SUCCESS:
+        print(f"{prefix} {message}", flush=True)
     return function_code, sub_function_code, data
 
 
@@ -229,7 +230,7 @@ def ota_write(device, port, image_path):
                         raise OSError("CDC 写入无进展或返回长度无效，停止上传")
                     offset += written
                     sent += written
-                print(f"OTA 已提交：{sent}/{image_size} 字节（{sent * 100 // image_size}%）", flush=True)
+                print(f"\033[1GOTA 已提交：{sent}/{image_size} 字节（{sent * 100 // image_size}%）", flush=True, end="")
 
             # 不等下一次 READY，直接封口尾窗；固件允许 HID 结束先于 CDC 尾部到达。
             send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_FINISH, image_size.to_bytes(4, "big"))

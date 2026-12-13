@@ -9,6 +9,7 @@
 #include "receiver_events.h"
 #include "system_state.h"
 #include "receiver_ota.h"
+#include "receiver_udp.h"
 
 static const char *TAG = "receiver_usb";
 #define HID_RECEIVE_DATA_COUNT 6
@@ -393,8 +394,10 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
             receiver_ota_receive(buffer, size);
             continue;
         }
-        ESP_LOGI(TAG, "CDC RX: %u bytes", (unsigned)size);
-        // ESP_LOG_BUFFER_HEXDUMP(TAG, buffer, size, ESP_LOG_INFO);
+        /* CDC 回调只把最多 64 字节放入独立队列；队列满时丢新数据，不阻塞 USB 任务。 */
+        if (!receiver_udp_send_cdc(buffer, size)) {
+            ESP_LOGW(TAG, "CDC-to-UDP queue full or invalid; dropped %u bytes", (unsigned)size);
+        }
     }
 }
 
