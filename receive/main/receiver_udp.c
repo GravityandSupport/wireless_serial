@@ -56,6 +56,7 @@ static uint8_t receive_buffer[RECEIVER_UDP_BUFFER_SIZE];
 /* 仅接收任务调用，length 已由 recvfrom 保证在 1..RECEIVER_UDP_BUFFER_SIZE 内。
  * 严格只写下一个槽位，满时不跳号、不覆盖旧数据；发布数据后再通知发送任务。
  */
+// 存储网络udp透传过来的数据，存储数据后唤醒 udp_send_task 函数，取 udp_receive_data 缓冲区数据
 static bool udp_buffer_push(const uint8_t *data, size_t length)
 {
     bool stored = false;
@@ -75,6 +76,7 @@ static bool udp_buffer_push(const uint8_t *data, size_t length)
     return stored;
 }
 
+// usb cdc 传过来的数据，要通过udp发送出去，存储在 cdc_udp_queue 缓冲区
 bool receiver_udp_send_cdc(const uint8_t *data, size_t length)
 {
     if (data == NULL || length == 0 || length > RECEIVER_UDP_CDC_SLOT_SIZE) {
@@ -102,6 +104,10 @@ bool receiver_udp_send_cdc(const uint8_t *data, size_t length)
 /* 队列写下标之前的槽位严格按环形顺序推进；只允许发送任务释放队头。 */
 static bool udp_send_cdc_queue(void)
 {
+    pthread_mutex_lock(&api_lock);
+    int sock = active_socket;
+    struct sockaddr_in destination = send_to;
+    pthread_mutex_unlock(&api_lock);
     for (;;) {
         portENTER_CRITICAL(&cdc_udp_lock);
         cdc_udp_slot_t *entry = &cdc_udp_queue[cdc_udp_read_index];
@@ -112,10 +118,6 @@ static bool udp_send_cdc_queue(void)
         size_t length = entry->length;
         portEXIT_CRITICAL(&cdc_udp_lock);
 
-        pthread_mutex_lock(&api_lock);
-        int sock = active_socket;
-        struct sockaddr_in destination = send_to;
-        pthread_mutex_unlock(&api_lock);
         ssize_t sent = -1;
         int send_error = 0;
         if (sock >= 0 && destination.sin_addr.s_addr != 0 && destination.sin_port != 0) {
@@ -155,7 +157,6 @@ static void udp_send_task(void *arg)
          * 检查为空与下一次等待之间到达的通知会被保留，不会丢失唤醒。
          */
         for (;;) {
-            bool did_work = false;
             for (size_t attempt = 0; attempt < 2; ++attempt) {
                 size_t queue_id = (udp_send_next_queue + attempt) % 2;
                 if (queue_id == 0) {
@@ -182,7 +183,6 @@ static void udp_send_task(void *arg)
                         entry->length = 0;
                         udp_read_index = (udp_read_index + 1) % UDP_RECEIVE_DATA_COUNT;
                         portEXIT_CRITICAL(&udp_buffer_lock);
-                        did_work = true;
                     } else {
                         portEXIT_CRITICAL(&udp_buffer_lock);
                     }
@@ -191,15 +191,11 @@ static void udp_send_task(void *arg)
                     bool has_data = cdc_udp_queue[cdc_udp_read_index].use;
                     portEXIT_CRITICAL(&cdc_udp_lock);
                     if (has_data) {
-                        did_work = udp_send_cdc_queue() || did_work;
+                        udp_send_cdc_queue();
                     }
                 }
             }
             udp_send_next_queue = (udp_send_next_queue + 1) % 2;
-            if (!did_work) {
-                /* 防止检查队列与休眠之间丢通知：事件通知会保留到下一次 wait。 */
-                break;
-            }
         }
     }
 }
