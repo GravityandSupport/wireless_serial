@@ -1,0 +1,240 @@
+#include "data_relay.h"
+
+#include <vector>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "esp_log.h"
+#include "lwip/sockets.h"
+
+#include "ThreadSafeBoundedQueue.h"
+#include "safe_thread.h"
+#include "outLog.h"
+
+#include "tinyusb.h"
+#include "tusb_cdc_acm.h"
+
+// 暂按现有 CDC 队列容量保留 10 条；满时丢新数据，避免覆盖尚未处理的数据。
+constexpr size_t CDC_DATA_QUEUE_CAPACITY = 10;
+ThreadSafeBoundedQueue<std::vector<uint8_t>> cdc_data_queue(
+    CDC_DATA_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
+
+// UDP 数据按整包入队，沿用现有接收方向的 10 条、每包最多 1024 字节约束。
+constexpr size_t UDP_DATA_QUEUE_CAPACITY = 10;
+constexpr size_t UDP_DATA_MAX_SIZE = 1024;
+ThreadSafeBoundedQueue<std::vector<uint8_t>> udp_data_queue(
+    UDP_DATA_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
+
+// 队列先构造、线程后构造，确保退出时先等待线程结束，再销毁队列。
+SafeThread cdc_receive_thread;
+SafeThread udp_receive_thread;
+SafeThread cdc_send_thread;
+
+extern "C" bool data_relay_cdc_push(uint8_t *data, size_t length)
+{
+    if (data == nullptr || length == 0) {
+        return false;
+    }
+
+    return cdc_data_queue.push(std::vector<uint8_t>(data, data + length));
+}
+
+static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_port)
+{
+    struct sockaddr_in destination = {};
+    destination.sin_family = AF_INET;
+    destination.sin_addr = udp_ip;
+    destination.sin_port = htons(udp_port);
+    std::vector<uint8_t> data;
+    // 在线程函数内部持续取队列并发送，停止或暂停后返回 SafeThread 的状态循环。
+    while (cdc_receive_thread.isRunning()) {
+        data.clear();
+        if (cdc_data_queue.timed_pop(data, 20)) {
+
+            // UDP 按整包非阻塞发送；成功仅代表本地协议栈接受，不保证对端收到。
+            const ssize_t sent = sendto(sockfd, data.data(), data.size(),
+                                        MSG_DONTWAIT,
+                                        reinterpret_cast<const struct sockaddr *>(&destination),
+                                        sizeof(destination));
+            if (sent == static_cast<ssize_t>(data.size())) {
+                
+            } else {
+                // 保持当前逻辑：失败延时后取下一条，不额外加入当前数据重试流程。
+                SafeThread::msDelay(20);
+            }
+        }
+    }
+}
+
+// =====================================================================================
+
+static void udp_receive_task(int sockfd)
+{
+    // 多接收一个字节用于识别超长包，避免将被截断的 UDP 数据作为完整包入队。
+    uint8_t buffer[UDP_DATA_MAX_SIZE + 1];
+    while (udp_receive_thread.isRunning()) {
+        // select 会修改集合和超时值，每次等待前必须重新设置。
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(sockfd, &read_fds);
+        struct timeval timeout = {};
+        timeout.tv_sec = 1;
+        const int ready = select(sockfd + 1, &read_fds, nullptr, nullptr, &timeout);
+
+        if (ready < 0) {
+            SafeThread::msDelay(20);
+            continue;
+        }
+        if (ready == 0 || !FD_ISSET(sockfd, &read_fds)) {
+            continue;
+        }
+
+        const ssize_t received = recvfrom(sockfd, buffer, sizeof(buffer), 0, nullptr, nullptr);
+        if (received < 0) {
+            // 非阻塞 socket 在就绪状态变化时可能返回 EAGAIN，不作为有效数据入队。
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                SafeThread::msDelay(20);
+            }
+            continue;
+        }
+        if (received == 0 || static_cast<size_t>(received) > UDP_DATA_MAX_SIZE) {
+            continue;
+        }
+
+        // 队列复制整包数据；满时丢新包，不覆盖旧数据，也不等待消费者腾出空间。
+        udp_data_queue.push(std::vector<uint8_t>(buffer, buffer + received));
+    }
+}
+
+// =====================================================================================
+
+// 普通任务调用，由调用方串行发送；attempt_count 为本次最多尝试次数，0 表示不尝试。
+// queued 必须有效，返回本次实际入队字节数；false 也可能已经部分入队，不可重发这部分。
+extern "C" bool data_relay_usb_cdc_send(const uint8_t *data, size_t length,
+                                        uint32_t attempt_count, size_t *queued)
+{
+    if (queued == nullptr) {
+        return false;
+    }
+    *queued = 0;
+    if ((data == nullptr && length != 0) ||
+        !tusb_cdc_acm_initialized(TINYUSB_CDC_ACM_0) ||
+        !tud_cdc_n_connected(TINYUSB_CDC_ACM_0)) {
+        return false;
+    }
+
+    for (uint32_t attempt = 0; attempt < attempt_count; ++attempt) {
+        if (*queued < length) {
+            *queued += tinyusb_cdcacm_write_queue(
+                TINYUSB_CDC_ACM_0, data + *queued, length - *queued);
+        }
+
+        // 非阻塞 flush；全部入队后仍需继续 flush，不能将入队完成视为发送完成。
+        const esp_err_t rc = tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
+        if (*queued == length && rc == ESP_OK) {
+            return true;
+        }
+        if (rc != ESP_OK && rc != ESP_ERR_NOT_FINISHED) {
+            return false;
+        }
+        if (attempt + 1 < attempt_count) {
+            SafeThread::msDelay(1);
+        }
+    }
+    return false;
+}
+
+static void cdc_send_task(void)
+{
+    std::vector<uint8_t> data;
+    while (cdc_send_thread.isRunning()) {
+        data.clear();
+        if (!udp_data_queue.timed_pop(data, 20)) {
+            continue;
+        }
+
+        size_t queued = 0;
+        // 每次只发送尚未入队的后缀；全部入队后以零长度继续 flush。
+        const bool sent = data_relay_usb_cdc_send(data.data(), data.size(), 3, &queued);
+        if (sent && queued == data.size()) {
+            
+        }else{ // 发送失败
+            
+        }
+    }
+}
+
+// =====================================================================================
+
+static int udp_init(struct in_addr receive_ip, uint16_t receive_port)
+{
+    // 收发共用此 socket，初始化时完成绑定，成功后才允许启动收发线程。
+    const int sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sockfd < 0) {
+        ESP_LOGE("data_relay", "创建 UDP socket 失败");
+        return -1;
+    }
+
+    // 保留已有标志，仅增加非阻塞模式；配置失败时回收本次创建的句柄。
+    const int flags = fcntl(sockfd, F_GETFL, 0);
+    if (flags < 0 || fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        ESP_LOGE("data_relay", "设置 UDP 非阻塞模式失败");
+        close(sockfd);
+        return -1;
+    }
+
+    struct sockaddr_in local_address = {};
+    local_address.sin_family = AF_INET;
+    local_address.sin_addr = receive_ip;
+    local_address.sin_port = htons(receive_port);
+    if (bind(sockfd, reinterpret_cast<const struct sockaddr *>(&local_address),
+             sizeof(local_address)) < 0) {
+        // 绑定失败时不发布不可用的句柄，允许下一次初始化重新创建。
+        ESP_LOGE("data_relay", "绑定 UDP 接收地址失败");
+        close(sockfd);
+        return -1;
+    }
+
+    return sockfd;
+}
+
+extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_port,
+                                    const char *send_ip, uint16_t send_port)
+{
+    static int sockfd = -1;
+
+    struct in_addr destination_ip = {};
+    struct in_addr local_ip = {};
+    if (receive_ip == nullptr || send_ip == nullptr || receive_port == 0 || send_port == 0 ||
+        inet_pton(AF_INET, receive_ip, &local_ip) != 1 ||
+        inet_pton(AF_INET, send_ip, &destination_ip) != 1) {
+        return false;
+    }
+
+    cdc_receive_thread.stop(true);
+    udp_receive_thread.stop(true);
+
+    // 0 也是合法句柄，只有 -1 表示尚未创建或上次初始化失败。
+    if (sockfd >= 0) {
+        close(sockfd);
+        sockfd = -1;
+    }
+    sockfd = udp_init(local_ip, receive_port);
+    if (sockfd < 0) {
+        return false;
+    }
+
+    // 回调参数按值保存，调用返回后不依赖传入 IP 字符串的生命周期。
+    cdc_receive_thread.set_callback(cdc_receive_task, sockfd, destination_ip, send_port);
+    udp_receive_thread.set_callback(udp_receive_task, sockfd);
+    cdc_send_thread.set_callback(cdc_send_task);
+
+    udp_receive_thread.start("udp_receive");
+    cdc_receive_thread.start("cdc_receive");
+    cdc_send_thread.start("cdc_send");
+
+    return true;
+}

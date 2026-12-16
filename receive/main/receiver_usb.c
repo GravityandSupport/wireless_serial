@@ -10,6 +10,7 @@
 #include "system_state.h"
 #include "receiver_ota.h"
 #include "receiver_udp.h"
+#include "data_relay.h"
 
 static const char *TAG = "receiver_usb";
 #define HID_RECEIVE_DATA_COUNT 6
@@ -326,6 +327,7 @@ const uint8_t *tud_hid_descriptor_report_cb(uint8_t instance)
     return report_descriptor;
 }
 
+//  当 USB 主机发送 GET_REPORT 控制请求，要求设备返回某个特定的 HID 报告时，此回调被触发。
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                               hid_report_type_t report_type, uint8_t *buffer,
                               uint16_t reqlen)
@@ -338,6 +340,7 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     return 0; /* Verification only: no input report available. */
 }
 
+// 当 USB 主机向设备发送 SET_REPORT 控制请求，或者通过中断 OUT 端点发来数据时，TinyUSB 会调用此回调。
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            hid_report_type_t report_type, const uint8_t *buffer,
                            uint16_t bufsize)
@@ -394,10 +397,8 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
             receiver_ota_receive(buffer, size);
             continue;
         }
-        /* CDC 回调只把最多 64 字节放入独立队列；队列满时丢新数据，不阻塞 USB 任务。 */
-        if (!receiver_udp_send_cdc(buffer, size)) {
-            ESP_LOGW(TAG, "CDC-to-UDP queue full or invalid; dropped %u bytes", (unsigned)size);
-        }
+
+        data_relay_cdc_push(buffer, size);
     }
 }
 

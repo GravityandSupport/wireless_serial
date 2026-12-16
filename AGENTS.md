@@ -13,30 +13,35 @@
 - Python `hidapi` 绑定 `device.read(size, 0)` 是无超时读取，不能用于排空旧报告；
   OTA 开始前排空使用正数短超时（当前 1 ms），避免 PC 等回复、设备等 START 的相互等待。
 
-## UDP 转发到 USB CDC
+## 接收端 CDC 与 UDP 双向转发
 
-- CDC→UDP 使用 `receiver_udp.c` 内独立 10×64 字节环形队列，不与既有 UDP→CDC 队列共用；
-  `cdc_rx` 将非 OTA 数据入队，满时丢新数据、不阻塞 USB 回调。`udp_send_task` 轮流服务两队列。
-- 远端地址来自 `system_state_t.remote_ip`（点分 IPv4 字符串）和 `remote_port`（主机序端口），
-  在 `receiver_udp_start` 快照到静态 `send_to`，BLE 通用配置更新后由 bit 8 事件刷新；
-  协议详情见 `docs/usb_hid_protocol.md`。
-
-- DTR 实际变化时，`on_line_state_changed` 保存 DTR/RTS 最新值后投递
-  `RECEIVER_EVENT_CDC_DTR_CHANGED`（bit 5）；RTS 单独变化不触发，重复事件可合并。
-- `receiver_udp.c` 使用独立接收、发送任务和 `UDP_RECEIVE_DATA_COUNT`（当前 10）槽环形缓冲。
-  读写下标均严格循环递增，满时丢弃新包，不覆盖旧数据，也不等待 USB 发送。
-- 发送任务使用任务通知唤醒，一次唤醒排空全部待发数据；缓冲非空时持续发送/重试，
-  不等待新 UDP 包触发。USB 忙或未就绪时保留队头槽位和已入队偏移，完成后才释放槽位。
-- 发送任务只创建一次；接收异常重启不清空旧缓冲，保证旧数据排在新数据前发送。
-- UDP 接收任务通过根目录 task_manager 管理：Task_Create 创建，Task_RequestStop 配合
-  eventfd 唤醒 select，Task_Join 确认退出后 Task_Destroy；接收函数清理 socket 后返回。
-  lifecycle_lock 串行化 start/stop，Join 时释放 api_lock，避免退出清理死锁。
-- receiver_udp_stop 超时保留管理上下文，后续 stop/start 再等待回收，不强制删除任务。`receiver_udp_start` 先共用停止逻辑等待旧任务退出
-  （最多 1000 ms），失败不再启动；停止/重启仅涉及接收任务，发送任务与环形缓冲保留。
-- CDC 发送统一调用 `receiver_usb_send_cdc(data, length, timeout_ticks, queued)`，实现位于
-  `receiver_usb.c`；总超时包含锁等待，0 为非阻塞尝试，`portMAX_DELAY` 为永久等待。
-  真正错误立即返回，`queued` 返回已入队字节数；UDP 使用 20 ms 有限等待并保留偏移重试，
-  确保 CDC 未就绪时 CDC→UDP 方向仍能运行。
+- receiver_udp.c 使用两个独立 QueueHandle_t 队列：cdc_to_udp_queue 为 10×64 字节，
+  udp_to_cdc_queue 为 10×1024 字节；每个方向另有一条由发送任务持有的在途数据。
+  不再使用手工环形缓冲、use 标记、读写下标或用于数据发布的自旋锁。
+- receiver_udp_init() 在 app_main 的 system_state_init 后、USB/BLE/网络事件生产者前调用，
+  一次创建两个队列和常驻发送任务；失败时回收本轮临时资源，不发布半初始化句柄。
+- cdc_rx 将非 OTA 数据用 xQueueSend(..., 0) 入 CDC→UDP 队列；UDP 接收任务同样
+  零等待入 UDP→CDC 队列。队列满时丢新数据，不覆盖旧数据，不阻塞 USB/UDP 接收。
+- cdc_to_udp_task、udp_to_cdc_task 分别用 xQueueReceive(..., portMAX_DELAY) 等待数据，
+  各自发送，不再用任务通知或同一任务轮询两个方向。取出的在途数据成功处理后才取下一条，
+  网络/USB 未就绪或出错时保留数据并延时重试，无需新包唤醒，两个方向互不等待。
+- 远端地址来自 system_state_t.remote_ip（点分 IPv4）和 remote_port（主机序），
+  receiver_udp_start 快照到静态 send_to，BLE 通用配置更新后由 bit 8 事件刷新。
+  CDC→UDP 每次重试在 api_lock 内读取最新目标并执行非阻塞 sendto，避免 fd 被关闭复用。
+- UDP 接收保持 select + eventfd，通过 task_manager 的 Task_Create、Task_RequestStop、
+  Task_Join、Task_Destroy 管理；清理 socket 后返回，不能强制删除。
+  lifecycle_lock 串行化 start/stop，Join 期间释放 api_lock，避免退出清理死锁。
+- receiver_udp_stop 超时保留管理上下文，后续 stop/start 继续等待回收；start 最多等待旧任务
+  1000 ms，失败不再启动。停止/重启仅涉及 UDP 接收任务及 socket，不删除/重置两个队列，
+  不停止发送任务，也不丢弃发送任务中的在途数据。
+- UDP→CDC 统一调用 receiver_usb_send_cdc，单次等待 20 ms，以 queued 累加偏移，只续传后缀。
+  全部入队但 flush 尚未成功时，以零长度继续 flush，完成前不取下一包，避免重复入队。
+  底层接口的总超时含锁等待；0 为非阻塞尝试，portMAX_DELAY 为永久等待，错误立即返回。
+- DTR 实际变化时，on_line_state_changed 保存 DTR/RTS 最新值后投递
+  RECEIVER_EVENT_CDC_DTR_CHANGED（bit 5）；RTS 单独变化不触发，重复事件可合并。
+- 主机回归测试 tests/run_receiver_udp_queue_test.py 编译真实 receiver_udp.c，检查队列满、
+  按值复制/FIFO、初始化回滚、发送恢复、部分 CDC 发送/flush 和 stop/start 保留数据；
+  使用受控后端，不替代硬件上的 RTOS 并发和双向压力测试。
 
 ## 代码编写偏好
 
@@ -94,4 +99,21 @@
 - UART→UDP 10×64、UDP→UART 10×1024 独立队列与发送任务，另各有一条在途数据；
   满时丢新数据，串口部分发送只续传后缀，超 1024 字节 UDP 整包丢弃，移除周期测试 UDP。
 - receiver_udp_start/stop 用 lifecycle_lock 串行，api_lock 保护 socket 生命周期和 sendto；
-  两方向轮流服务，CDC 有限等待且保留 offset，无进度让出 CPU，避免拖住另一方向或空转。
+  两方向使用独立 QueueHandle_t 和常驻发送任务，CDC 有限等待且保留 offset，错误延时重试；
+  全部入队后仍需确认 flush 成功，避免最后一包停留在 USB 软件缓冲。
+
+
+## KCP 迁移（2026-12-15，覆盖前述裸 UDP 转发细节）
+
+- 两端使用用户的 receive/main/ikcp.c/.h 同一份源码，公共参数/适配在 common/kcp_transport.h。
+  conv=0x53455231，MTU1200、单消息最大1024、消息模式、窗口32/128、nodelay(1,10,2,0)。
+- 原 UDP API 名和 BLE 端点帧保留，底层变为 KCP over UDP，不兼容裸 UDP，必须同时更新两端。
+  双向由实际公布监听 socket 收发，输入只接受配置的对端 IP/端口，select 10ms 周期驱动 update。
+- 同一把锁串行化每端所有 KCP API、输出和 socket 关闭；输出回调不能递归加锁。
+  waitsnd 限制32，send 接受后才消费下一条，输出失败由 KCP 重传，不重复提交应用数据。
+- CDC/UART 发送入口满队列仍丢新数据；KCP 解码后的应用接收队列满则暂停 recv，以窗口背压。
+  本次把现有三次重试后丢弃改回持续保留重试，接收端最小等待10ms避免1ms换算为0 tick忙等。
+- stop/start 保留 KCP 控制块、序号、待确认及应用队列；只支持同一设备对。无会话重置握手，
+  单端重启不能透明恢复，须两端一起重建会话；不能承诺跨重启或应用入队前丢弃数据的可靠性。
+- tests/kcp_transport_test.c 用真实算法做双向丢包/乱序/重复/背压测试；
+  receiver_udp_queue_test.c 为平台与传输适配受控测试，不能替代射频及并发硬件验证。

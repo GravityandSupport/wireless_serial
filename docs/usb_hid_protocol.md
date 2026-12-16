@@ -84,15 +84,43 @@ bootloader 或分区表。保留固定 64 字节 HID 报告，下面示例省略
   45 秒 HID 状态等待超时。HID 与 CDC 均由主线程操作，上传期间其他交互命令排队。
   `ota_start`、`ota_finish <十进制固件字节数>` 和状态/额度显示保留用于手动调试。
 
-## CDC 数据经 UDP 转发
+## 接收端 CDC 与 UDP 双向转发
 
-接收端 CDC 收到非 OTA 数据后，按 CDC 当前读取到的最多 64 字节块写入独立的
-10 槽环形缓冲，并由 `udp_send_task` 通过 UDP `sendto` 转发至状态中的远端地址。
-此队列与既有 UDP→CDC 队列分开；发送任务轮流检查两个队列。CDC 队列满时丢弃新块，
-不阻塞 TinyUSB 回调。`system_state_t.remote_ip` 为点分十进制 IPv4 文本，
-`remote_port` 为主机序 16 位端口；`receiver_udp_start()` 将它们快照到静态 `send_to`，
-BLE 通用配置更新后由事件任务调用 `receiver_udp_refresh_remote()` 刷新，无需重启监听。
-地址未配置或无效、端口为 0、UDP socket 未启动时，队头保留待重试；启动时打印目标值。
+两个方向均在 receiver_udp.c 内使用独立 FreeRTOS QueueHandle_t 队列，任务结构参照发送端
+transmit/main/udp_sender.c：
+
+- CDC→UDP：cdc_rx → cdc_to_udp_queue（10×64 字节）→ cdc_to_udp_task → sendto。
+- UDP→CDC：select/recvfrom → udp_to_cdc_queue（10×1024 字节）→ udp_to_cdc_task → receiver_usb_send_cdc。
+
+receiver_udp_init() 在 app_main 中先于 USB/BLE/网络事件生产者执行，创建两个队列和常驻
+发送任务；只初始化转发资源，不启动 Wi-Fi 或 socket。初始化失败回收临时资源，成功后
+队列和任务不会在接收任务重启时销毁。每个队列可等待 10 条数据，另有一条出队后由对应
+发送任务独占的在途数据。生产者通过 xQueueSend(..., 0) 按值复制，满时丢新数据，
+不阻塞 TinyUSB/UDP 接收，不覆盖旧数据。CDC 非 OTA 数据保持每次最多 64 字节；
+单次 UDP 最多读取 1024 字节，超出部分仍由 UDP 丢弃，保持既有接收行为。
+
+两个发送任务分别阻塞等待 xQueueReceive(..., portMAX_DELAY)，不再共用一个任务轮询，
+也不需要额外任务通知唤醒。发送未完成时只持有并重试当前数据，不取下一条，不改变 FIFO
+顺序。网络或 USB 未就绪时延时重试，恢复后无需新数据触发，也不会卡住另一个方向。
+
+system_state_t.remote_ip 为点分 IPv4 文本，remote_port 为主机序 16 位端口。
+receiver_udp_start() 将它们快照到 send_to；BLE 更新后由事件任务调用
+receiver_udp_refresh_remote() 刷新，无需重启监听。CDC→UDP 每次重试都在 api_lock 内
+读取最新目标并执行非阻塞 sendto；同一锁保护 socket 关闭，防止 fd 被关闭并复用。
+目标缺失、socket 未启动或 sendto 失败时保留整包，20 ms 后重试，不拆分 UDP 报文。
+
+UDP→CDC 每次调用 receiver_usb_send_cdc 最多等待 20 ms，按 queued 累加已入队偏移，
+失败或超时后仅续发未入队后缀；全部入队但 flush 尚未成功时，以零长度调用继续 flush，
+成功后才取下一条，避免重复发送或漏掉最后一次 flush。错误重试间隔 20 ms。
+
+UDP 接收仍用 select + eventfd 和 task_manager 协作退出。start/stop 只管理接收任务及
+socket，两个队列和发送任务中的在途数据均保留。stop 超时不强制删除，后续 start 会先
+继续等待回收旧任务（最多 1000 ms），成功后才重新绑定，保证旧数据先于新数据发送。
+
+主机回归测试入口为 tests/run_receiver_udp_queue_test.py，在 Visual Studio 开发者终端
+运行即可。测试直接编译真实转发实现，以受控队列、socket、USB 后端验证初始化失败回滚、
+满队列丢新数据、按值复制、FIFO、断网/目标更新重试、CDC 部分发送/零长度 flush 及
+stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/Wi-Fi 硬件，仍需真机双向压力测试。
 
 ## 待明确的地址约定
 
@@ -256,3 +284,39 @@ UDP 提交失败保留队头并延时重试。UDP 本身不保证到达、顺序
 无需硬件的协议测试为 `tests/ble_config_protocol_test.c`，直接调用固件共用的组帧、
 校验和大端整数编解码函数，覆盖已知二进制帧、错误头、缺失/多余字节、0/255 字节数据
 以及含高位的 32 位整数。可用支持 C11 的主机编译器编译后运行；不代替上述硬件链路验收。
+
+
+## KCP 双端迁移（2026-12-15，覆盖前述裸 UDP 转发说明）
+
+接收端和发送端均改用 KCP over UDP，原有 receiver_udp_*、udp_sender_* 接口名为兼容调用方保留。
+BLE 仍下发原有 IP/UDP 监听端口，不新增或改变配置帧。两端必须同时更新固件，旧裸 UDP 不兼容。
+编译均使用用户提供的 receive/main/ikcp.c、ikcp.h 同一份源码，未修改第三方算法文件。
+
+共用配置在 common/kcp_transport.h：固定 conv=0x53455231，MTU=1200（含 KCP 头），
+消息模式，单消息上限 1024 字节（小于 MSS=1176），发送窗口 32、接收窗口 128，
+nodelay(1,10,2,0)，保留拥塞控制。KCP 原生头字段按算法自身的小端格式，
+不使用 BLE 配置的大端业务整数格式。conv 是双方约定的会话标识，不是鉴权信息。
+
+每个设备使用实际绑定并通过 BLE 公布的同一个 UDP socket 输出数据、ACK、探测和重传。
+输入严格匹配已配置对端 IPv4 和监听端口，再交 ikcp_input，超 MTU UDP 整包忽略。
+只有 ikcp_recv 得到的完整消息才能送 CDC/UART，原始 KCP 头不会进入串口。
+select 使用 10 ms 超时驱动 ikcp_update，空闲、丢包、应用队列满时仍运行 ACK/重传逻辑。
+
+发送任务只有在 ikcp_send 接受后才取下一条；ikcp_waitsnd 最大限制为 32 段，防止断网时
+不断把应用队列搬到无界 KCP 发送缓存。用户提供版本 ikcp_send 返回接受的字节数，
+适配同时兼容旧版返回 0 的成功约定。输出回调 sendto 失败不重复提交应用消息，由 KCP 超时重传。
+同一把锁保护每端所有 KCP API 和 socket 生命周期，输出回调已在锁内，不能再次加锁。
+
+应用发送入口仍是 10×64 队列，满时零等待失败；KCP 不能挽回入队前被丢弃的数据。
+应用接收仍为 10×1024 队列，但满时不从 KCP 取出消息，通过接收窗口背压，
+不会在 KCP 已确认后因应用队列满而丢消息。CDC/UART 部分发送保留进度持续重试，
+已全部入 CDC 软件缓冲但未 flush 完成时以零长度继续 flush。
+
+stop/start 仅关闭/重建底层 socket，保留 KCP 状态、应用队列和在途消息，恢复后继续重传。
+当前没有会话协商、鉴权或持久化：仅支持同一对设备的一条会话；不能把保留中的会话切给另一设备。
+任何一端重启都会丢失序号和未确认数据，必须两端一起重启重建会话，不能承诺跨重启可靠。
+接收确认只表示进入对端 KCP 缓存，不表示 PC 或外部 UART 已消费。
+
+验证：两端 IDF 构建；接收端受控队列/USB/socket 回归；tests/kcp_transport_test.c 直接编译
+真实 KCP，在双向 400 条 64/1024 字节消息中注入丢包、重排、重复、输出失败和 2 秒消费暂停，
+核对顺序、二进制内容、不重复及待确认段数上限。此测试不替代真机 Wi-Fi/USB/UART 压力测试。
