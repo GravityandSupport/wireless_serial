@@ -5,11 +5,13 @@
 #include "outLog.h"
 
 SafeThread::~SafeThread() {
+#if defined(__linux__)
     {
         std::lock_guard<std::mutex> lock(mtx_);
         // 线程不能等待自身退出，也不能在回调尚未返回时销毁自身
         if (std::this_thread::get_id() == thread_id_) std::terminate();
     }
+#endif
     stop(true);
 }
 
@@ -30,7 +32,9 @@ void SafeThread::start(const std::string& name, bool wait) {
     // thread_ 的赋值在锁内，不会与其他 start() 并发
     // try {
         thread_ = std::thread(&SafeThread::eventLoop, this);
+#if defined(__linux__)
         thread_id_ = thread_.get_id();
+#endif
     // } catch (...) {
     //     state_ = State::Stopped;
     //     cv_.notify_all();
@@ -48,8 +52,11 @@ void SafeThread::stop(bool wait) {
     if (state_ != State::Stopped) state_ = State::Stopping;
     cv_.notify_all();
 
-    // 回调内允许请求停止，由外部调用者或析构函数等待退出
-    if (!wait || std::this_thread::get_id() == thread_id_) return;
+    // 仅 Linux 查询当前线程 ID；其他平台在回调内须用 stop(false)，由外部等待退出。
+    if (!wait) return;
+#if defined(__linux__)
+    if (std::this_thread::get_id() == thread_id_) return;
+#endif
 
     // 同一时刻只允许一个调用者回收线程，其他调用者等待回收完成
     if (joining_) {
@@ -64,7 +71,9 @@ void SafeThread::stop(bool wait) {
     t.join();
     lock.lock();
     joining_ = false;
+#if defined(__linux__)
     thread_id_ = std::thread::id();
+#endif
     cv_.notify_all();
 }
 

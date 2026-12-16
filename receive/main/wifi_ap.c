@@ -26,11 +26,8 @@ static void ap_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (id == WIFI_EVENT_AP_STACONNECTED) {
         const wifi_event_ap_staconnected_t *event = data;
         ESP_LOGI(TAG, "Station " MACSTR " joined, AID=%d", MAC2STR(event->mac), event->aid);
-        esp_err_t rc = receiver_events_post(RECEIVER_EVENT_START_UDP);
-        if (rc != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to post start udp event; rc=%d", rc);
-        }
-        rc = receiver_events_post(RECEIVER_EVENT_SEND_LOCAL_ENDPOINT);
+
+        esp_err_t rc = receiver_events_post(RECEIVER_EVENT_SEND_LOCAL_ENDPOINT);
         if (rc != ESP_OK) {
             ESP_LOGE(TAG, "Failed to post local endpoint event; rc=%d", rc);
         }

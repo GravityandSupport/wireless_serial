@@ -1,6 +1,4 @@
 #include "udp_sender.h"
-#include "../../common/kcp_transport.h"
-#include "esp_timer.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -28,16 +26,8 @@ static struct sockaddr_in target;
 static uint16_t local_port;
 static bool initialized;
 
-static ikcpcb *transport;
+/* endpoint_lock 保护目标地址、监听端口及 socket 生命周期，sendto 期间不得关闭 socket。 */
 static int active_socket = -1;
-/* endpoint_lock 串行化 KCP API 和 socket 生命周期；输出回调不得再次加锁。 */
-static int kcp_output(const char *data, int length, ikcpcb *kcp, void *user)
-{
-    if (active_socket < 0 || !target.sin_port || !target.sin_addr.s_addr) return -1;
-    return sendto(active_socket, data, length, 0, (struct sockaddr *)&target,
-                  sizeof(target)) == length ? 0 : -1;
-}
-static uint32_t kcp_now(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 
 static bool wifi_ready(void)
 {
@@ -70,8 +60,13 @@ static void uart_to_udp_task(void *arg)
             bool submitted = false;
             if (wifi_ready()) {
                 _lock_acquire(&endpoint_lock);
-                if (active_socket >= 0 && target.sin_port && target.sin_addr.s_addr)
-                    submitted = serial_kcp_send(transport, packet.data, packet.length);
+                if (active_socket >= 0 && target.sin_port && target.sin_addr.s_addr) {
+                    /* 直接发送 UART 原始数据，不附加协议头；本地发送失败保留本包重试。
+                     * 成功仅表示协议栈接受，裸 UDP 不提供对端确认、重传或顺序保证。 */
+                    submitted = sendto(active_socket, packet.data, packet.length, MSG_DONTWAIT,
+                                       (struct sockaddr *)&target, sizeof(target)) ==
+                                (ssize_t)packet.length;
+                }
                 _lock_release(&endpoint_lock);
             }
             if (submitted) break;
@@ -129,41 +124,29 @@ static void udp_receive_task(void *arg)
             fd_set reads;
             FD_ZERO(&reads);
             FD_SET(sock, &reads);
-            _lock_acquire(&endpoint_lock);
-            if (target.sin_port && target.sin_addr.s_addr) {
-                ikcp_update(transport, kcp_now());
-                while (uxQueueSpacesAvailable(udp_to_uart) > 0) {
-                    int length = ikcp_peeksize(transport);
-                    if (length < 0) break;
-                    if (length > (int)sizeof(packet.data)) {
-                        ikcp_recv(transport, NULL, length);
-                        ESP_LOGW(TAG, "Oversized KCP message dropped");
-                        continue;
-                    }
-                    int count = ikcp_recv(transport, (char *)packet.data, sizeof(packet.data));
-                    if (count < 0) break;
-                    packet.length = (size_t)count;
-                    xQueueSend(udp_to_uart, &packet, 0);
-                }
-            }
-            _lock_release(&endpoint_lock);
-            struct timeval timeout = {.tv_sec = 0, .tv_usec = SERIAL_KCP_INTERVAL_MS * 1000};
+            /* 不再需要定时驱动协议重传；有限等待后继续监听同一 socket。 */
+            struct timeval timeout = {.tv_sec = 1, .tv_usec = 0};
             int ready = select(sock + 1, &reads, NULL, NULL, &timeout);
             if (ready < 0) {
                 if (errno == EINTR) continue;
                 ESP_LOGW(TAG, "UDP select failed: %d", errno); break;
             }
             if (ready > 0 && FD_ISSET(sock, &reads)) {
-                uint8_t data[SERIAL_KCP_MTU + 1];
+                /* 多读一个字节识别超长报文，超过应用上限时整包丢弃，不转发截断数据。 */
+                uint8_t data[TRANSMIT_UDP_UART_SIZE + 1];
                 struct sockaddr_in peer;
                 socklen_t peer_length = sizeof(peer);
                 ssize_t length = recvfrom(sock, data, sizeof(data), 0,
                                            (struct sockaddr *)&peer, &peer_length);
-                if (length > 0 && length <= SERIAL_KCP_MTU) {
+                if (length > 0 && length <= TRANSMIT_UDP_UART_SIZE) {
                     _lock_acquire(&endpoint_lock);
                     if (target.sin_port && peer.sin_port == target.sin_port &&
-                        peer.sin_addr.s_addr == target.sin_addr.s_addr)
-                        ikcp_input(transport, (const char *)data, (long)length);
+                        peer.sin_addr.s_addr == target.sin_addr.s_addr) {
+                        packet.length = (size_t)length;
+                        memcpy(packet.data, data, packet.length);
+                        /* 裸 UDP 无接收窗口背压；零等待入队，满时丢新包，不阻塞接收。 */
+                        xQueueSend(udp_to_uart, &packet, 0);
+                    }
                     _lock_release(&endpoint_lock);
                 } else if (length < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                     break;
@@ -185,8 +168,6 @@ esp_err_t udp_sender_init(void)
     uart_to_udp = xQueueCreate(TRANSMIT_FORWARD_QUEUE_COUNT, sizeof(uart_packet_t));
     udp_to_uart = xQueueCreate(TRANSMIT_FORWARD_QUEUE_COUNT, sizeof(udp_packet_t));
     if (!uart_to_udp || !udp_to_uart) goto fail;
-    transport = serial_kcp_create(NULL, kcp_output);
-    if (!transport) goto fail;
     TaskHandle_t send_task = NULL, uart_task = NULL;
     if (xTaskCreate(uart_to_udp_task, "uart_udp_send", 4096, NULL, 5, &send_task) != pdPASS) goto fail;
     if (xTaskCreate(udp_to_uart_task, "udp_uart_send", 4096, NULL, 5, &uart_task) != pdPASS) {
@@ -199,7 +180,6 @@ esp_err_t udp_sender_init(void)
     initialized = true;
     return ESP_OK;
 fail:
-    if (transport) { ikcp_release(transport); transport = NULL; }
     if (uart_to_udp) vQueueDelete(uart_to_udp);
     if (udp_to_uart) vQueueDelete(udp_to_uart);
     uart_to_udp = NULL; udp_to_uart = NULL;

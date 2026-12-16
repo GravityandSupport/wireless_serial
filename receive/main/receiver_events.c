@@ -8,7 +8,7 @@
 #include "receiver_connect.h"
 #include "receiver_scan.h"
 #include "receiver_send.h"
-#include "receiver_udp.h"
+#include "data_relay.h"
 #include "receiver_usb.h"
 #include "system_state.h"
 #include "wifi_ap.h"
@@ -188,9 +188,8 @@ static void handle_send_local_endpoint(void)
     }
     char ipv4[16];
     char port[6];
-    system_state_lock();
-    uint16_t local_port = system_state_get()->local_port;
-    system_state_unlock();
+    /* 首次端点下发可能早于 UDP 初始化，先生成端口，避免发送 0 被对端拒绝。 */
+    uint16_t local_port = ensure_local_port();
     snprintf(ipv4, sizeof(ipv4), IPSTR, IP2STR(&ip_info.ip));
     snprintf(port, sizeof(port), "%u", (unsigned)local_port);
     if (!send_ble_value("IPv4", ipv4_handle, ipv4)) {
@@ -206,10 +205,20 @@ static void handle_send_local_endpoint(void)
 
 static void handle_start_udp(void)
 {
-    uint16_t port = ensure_local_port();
-    esp_err_t rc = receiver_udp_start(port);
-    if (rc != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start UDP receiver; rc=%s", esp_err_to_name(rc));
+    ensure_local_port();
+    char remote_ip[sizeof(((system_state_t *)0)->remote_ip)];
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    uint16_t local_port = state->local_port;
+    uint16_t remote_port = state->remote_port;
+    memcpy(remote_ip, state->remote_ip, sizeof(remote_ip));
+    system_state_unlock();
+    remote_ip[sizeof(remote_ip) - 1] = '\0';
+
+    /* 状态中没有本地 IP，监听所有网卡；初始化会等待旧线程退出，不能持有状态锁调用。 */
+    if (!data_relay_udp_init("0.0.0.0", local_port, remote_ip, remote_port)) {
+        ESP_LOGE(TAG, "Failed to initialize data relay; local_port=%u remote=%s:%u",
+                 (unsigned)local_port, remote_ip, (unsigned)remote_port);
     }
 }
 
@@ -270,12 +279,9 @@ static void handle_cdc_dtr_rts_changed(void)
     system_state_unlock();
     ESP_LOGI(TAG, "USB CDC DTR/RTS changed; DTR=%u RTS=%u", (unsigned)dtr, (unsigned)rts);
     if(dtr){
-        /* 只发送图案正文，不包含结尾 NUL；事件处理串行执行，使用有限等待避免阻塞其他事件。 */
-        size_t queued = 0;
-        esp_err_t rc = receiver_usb_send_cdc((const uint8_t *)hello_logo, strlen(hello_logo),
-                                            pdMS_TO_TICKS(100), &queued);
-        if (rc != ESP_OK) {
-            ESP_LOGW(TAG, "CDC logo send failed; rc=%s queued=%u", esp_err_to_name(rc), (unsigned)queued);
+        /* 只复制图案正文入队，不包含结尾 NUL；由 CDC 发送线程异步发送，不阻塞事件任务。 */
+        if (!data_relay_udp_push((const uint8_t *)hello_logo, strlen(hello_logo))) {
+            ESP_LOGW(TAG, "CDC logo enqueue failed");
         }
     }
 }
@@ -285,7 +291,8 @@ static const struct {
     EventBits_t event;
     void (*handler)(void);
 } event_handlers[] = {
-    {RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT, receiver_udp_refresh_remote},
+    /* 旧模块已移除，兼容消费尚在投递的端点刷新事件，不执行操作。 */
+    {RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT, NULL},
     {RECEIVER_EVENT_START_AP, handle_start_ap},
     {RECEIVER_EVENT_SEND_WIFI_CREDENTIALS, handle_send_wifi_credentials},
     {RECEIVER_EVENT_CDC_DTR_RTS_CHANGED, handle_cdc_dtr_rts_changed},
@@ -304,7 +311,7 @@ static void receiver_event_task(void *arg)
         EventBits_t events = xEventGroupWaitBits(event_group, handled_events,
                                                 pdTRUE, pdFALSE, portMAX_DELAY);
         for (size_t i = 0; i < sizeof(event_handlers) / sizeof(event_handlers[0]); ++i) {
-            if ((events & event_handlers[i].event) != 0) {
+            if ((events & event_handlers[i].event) != 0 && event_handlers[i].handler != NULL) {
                 event_handlers[i].handler();
             }
         }

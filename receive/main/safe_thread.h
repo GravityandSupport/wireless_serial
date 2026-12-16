@@ -17,7 +17,9 @@ private:
     std::condition_variable cv_;
     State state_{State::Stopped};       // 唯一状态源，mtx_ 保护
     std::thread thread_;
+#if defined(__linux__)
     std::thread::id thread_id_;
+#endif
     bool joining_{false};
 
     ThreadCallback callback_;

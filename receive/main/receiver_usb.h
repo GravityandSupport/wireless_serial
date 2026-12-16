@@ -75,19 +75,6 @@
 esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length);
 
-/* 普通任务中通过 CDC 发送原始字节，不可在 ISR 或 TinyUSB 回调中阻塞调用。
- * timeout_ticks 是整次调用的总预算（含等待发送锁），使用 pdMS_TO_TICKS(ms) 转换；
- * 0 只尝试一次，portMAX_DELAY 永久等待发送完成，但发生错误仍立即返回。
- * ESP_ERR_NOT_FINISHED 是正常的忙状态，会继续等待，不作为错误返回。
- * queued 可为 NULL；非 NULL 时返回本次实际入队字节数，超时/错误后不得重发这部分。
- * length 为 0 时只 flush 已入队数据，data 可为 NULL；用于入队完成后继续等待 flush。
- * ESP_OK 表示全部入队且 CDC 软件发送队列已排空，不代表 PC 应用已收到数据。
- * 参数错误返回 ESP_ERR_INVALID_ARG，未初始化/USB 未就绪返回 ESP_ERR_INVALID_STATE，
- * 等待超时返回 ESP_ERR_TIMEOUT，其他发送错误原样返回；并发调用通过内部锁串行化。
- */
-esp_err_t receiver_usb_send_cdc(const uint8_t *data, size_t length,
-                               TickType_t timeout_ticks, size_t *queued);
-
 /* Call once at boot. Native USB: GPIO19 D-, GPIO20 D+.
  * Creates the HID receive task before enabling USB. OUT reports are buffered
  * in six slots and processed in order; new reports are dropped when full.

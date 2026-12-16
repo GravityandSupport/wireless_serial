@@ -21,7 +21,7 @@ ThreadSafeBoundedQueue<std::vector<uint8_t>> cdc_data_queue(
     CDC_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
 
-// UDP 数据按整包入队，沿用现有接收方向的 10 条、每包最多 1024 字节约束。
+// 队列保存 UDP 接收数据及本地待发给主机的数据；网络收包上限保持 1024 字节。
 constexpr size_t UDP_DATA_QUEUE_CAPACITY = 10;
 constexpr size_t UDP_DATA_MAX_SIZE = 1024;
 ThreadSafeBoundedQueue<std::vector<uint8_t>> udp_data_queue(
@@ -105,7 +105,7 @@ static void udp_receive_task(int sockfd)
         }
 
         // 队列复制整包数据；满时丢新包，不覆盖旧数据，也不等待消费者腾出空间。
-        udp_data_queue.push(std::vector<uint8_t>(buffer, buffer + received));
+        data_relay_udp_push(buffer, static_cast<size_t>(received));
     }
 }
 
@@ -141,10 +141,19 @@ extern "C" bool data_relay_usb_cdc_send(const uint8_t *data, size_t length,
             return false;
         }
         if (attempt + 1 < attempt_count) {
-            SafeThread::msDelay(1);
+            SafeThread::msDelay(10);
         }
     }
     return false;
+}
+
+extern "C" bool data_relay_udp_push(const uint8_t *data, size_t length)
+{
+    if (data == nullptr || length == 0) {
+        return false;
+    }
+
+    return udp_data_queue.push(std::vector<uint8_t>(data, data + length));
 }
 
 static void cdc_send_task(void)

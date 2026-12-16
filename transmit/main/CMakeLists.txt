@@ -3,7 +3,6 @@ set(srcs "main.c"
          "gatt_svr.c"
          "wifi_station.c"
          "udp_sender.c"
-         "../../receive/main/ikcp.c"
          "transmit_uart.c"
          "transmit_config.c")
 

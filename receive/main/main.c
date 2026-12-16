@@ -29,7 +29,6 @@
 #include "services/gap/ble_svc_gap.h"
 #include "receiver.h"
 #include "receiver_usb.h"
-#include "receiver_udp.h"
 #include "receiver_connect.h"
 #include "receiver_events.h"
 #include "receiver_scan.h"
@@ -85,8 +84,6 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
     ESP_ERROR_CHECK(system_state_init());
-    /* 先创建转发队列，再启用 USB 和事件生产者，避免启动窗口内的 CDC 数据无处入队。 */
-    ESP_ERROR_CHECK(receiver_udp_init());
     ESP_ERROR_CHECK(receiver_events_init());
     /* HID 任务会访问系统状态及事件组，必须在二者初始化成功后启用 USB。 */
     ESP_ERROR_CHECK(receiver_usb_init());
