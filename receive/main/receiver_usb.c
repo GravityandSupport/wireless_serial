@@ -292,33 +292,8 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
         ESP_LOGW(TAG, "Invalid HID report size: %u", (unsigned)bufsize);
         return;
     }
-    if (bufsize < 2 || buffer[0] != 0xAA || buffer[1] != 0x55) {
-        return;
-    }
 
-    bool stored = false;
-    /* TinyUSB 在任务上下文调用；与处理任务通过短临界区同步。 */
-    portENTER_CRITICAL(&hid_receive_lock);
-    TaskHandle_t task = hid_receive_task_handle;
-    hid_receive_data_context *entry = &hid_receive_data[hid_write_index];
-    if (task != NULL && entry->use == 0) {
-        memcpy(entry->data, buffer, bufsize);
-        entry->length = (uint8_t)bufsize;
-        entry->use = 1;
-        hid_write_index = (hid_write_index + 1) % HID_RECEIVE_DATA_COUNT;
-        stored = true;
-    }
-    portEXIT_CRITICAL(&hid_receive_lock);
-    if (stored) {
-        if (bufsize >= RECEIVER_HID_HEADER_SIZE &&
-            (((uint16_t)buffer[2] << 8) | buffer[3]) == RECEIVER_HID_FUNC_OTA) {
-            ESP_LOGI(TAG, "OTA HID RX queued: report_length=%u sub=0x%02X payload_length=%u",
-                     (unsigned)bufsize, buffer[4], (unsigned)buffer[5]);
-        }
-        xTaskNotifyGive(task);
-    } else {
-        ESP_LOGW(TAG, "HID RX dropped: buffer full or receive task unavailable");
-    }
+    data_relay_hid_push(buffer, bufsize);
 }
 
 static void cdc_rx(int itf, cdcacm_event_t *event)

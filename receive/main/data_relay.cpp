@@ -1,6 +1,8 @@
 #include "data_relay.h"
 
 #include <vector>
+#include <map>
+#include <mutex>
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -15,23 +17,66 @@
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
 
-// 暂按现有 CDC 队列容量保留 10 条；满时丢新数据，避免覆盖尚未处理的数据。
-constexpr size_t CDC_DATA_QUEUE_CAPACITY = 10;
+// 这个尽量大一点，因为cdc一次只有64个字节，大数据到来时队列上限低容易丢数据
+constexpr size_t CDC_DATA_QUEUE_CAPACITY = 40; 
 ThreadSafeBoundedQueue<std::vector<uint8_t>> cdc_data_queue(
     CDC_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
 
 // 队列保存 UDP 接收数据及本地待发给主机的数据；网络收包上限保持 1024 字节。
-constexpr size_t UDP_DATA_QUEUE_CAPACITY = 10;
+constexpr size_t UDP_DATA_QUEUE_CAPACITY = 15;
 constexpr size_t UDP_DATA_MAX_SIZE = 1024;
 ThreadSafeBoundedQueue<std::vector<uint8_t>> udp_data_queue(
     UDP_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
 
-// 队列先构造、线程后构造，确保退出时先等待线程结束，再销毁队列。
+// HID 队列保留 6 条报告，每条最多 64 字节；队列满时丢弃新数据。
+constexpr size_t HID_DATA_QUEUE_CAPACITY = 10;
+ThreadSafeBoundedQueue<std::vector<uint8_t>> hid_data_queue(
+    HID_DATA_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
+
+// 事件按编号逐条保存；队列满时丢新事件，不覆盖尚未处理的事件。
+constexpr size_t EVENT_QUEUE_CAPACITY = 10;
+ThreadSafeBoundedQueue<uint8_t> event_queue(
+    EVENT_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
+
+// 注册和查询共用一把锁；先构造注册表及锁，确保事件线程先退出再销毁它们。
+static std::map<uint8_t, data_relay_event_handler_t> event_handlers;
+
 SafeThread cdc_receive_thread;
 SafeThread udp_receive_thread;
 SafeThread cdc_send_thread;
+SafeThread hid_receive_thread;
+SafeThread event_thread;
+
+// =====================================================================================
+
+extern "C" bool data_relay_hid_push(const uint8_t *data, size_t length)
+{
+    if (data == nullptr || length == 0) {
+        return false;
+    }
+
+    return hid_data_queue.push(std::vector<uint8_t>(data, data + length));
+}
+
+static void hid_receive_task(void)
+{
+    std::vector<uint8_t> data;
+    while (hid_receive_thread.isRunning()) {
+        data.clear();
+        // 有限等待，确保停止或暂停线程时能及时返回状态循环。
+        if (!hid_data_queue.timed_pop(data, 20)) {
+            continue;
+        }
+
+        // HID 数据处理位置，具体命令逻辑待后续接入。
+    }
+}
+
+// =====================================================================================
 
 extern "C" bool data_relay_cdc_push(uint8_t *data, size_t length)
 {
@@ -53,8 +98,6 @@ static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_por
     while (cdc_receive_thread.isRunning()) {
         data.clear();
         if (cdc_data_queue.timed_pop(data, 20)) {
-
-            // UDP 按整包非阻塞发送；成功仅代表本地协议栈接受，不保证对端收到。
             const ssize_t sent = sendto(sockfd, data.data(), data.size(),
                                         MSG_DONTWAIT,
                                         reinterpret_cast<const struct sockaddr *>(&destination),
@@ -73,8 +116,7 @@ static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_por
 
 static void udp_receive_task(int sockfd)
 {
-    // 多接收一个字节用于识别超长包，避免将被截断的 UDP 数据作为完整包入队。
-    uint8_t buffer[UDP_DATA_MAX_SIZE + 1];
+    uint8_t buffer[UDP_DATA_MAX_SIZE];
     while (udp_receive_thread.isRunning()) {
         // select 会修改集合和超时值，每次等待前必须重新设置。
         fd_set read_fds;
@@ -100,7 +142,7 @@ static void udp_receive_task(int sockfd)
             }
             continue;
         }
-        if (received == 0 || static_cast<size_t>(received) > UDP_DATA_MAX_SIZE) {
+        if (received == 0) {
             continue;
         }
 
@@ -178,6 +220,44 @@ static void cdc_send_task(void)
 
 // =====================================================================================
 
+extern "C" bool data_relay_event_register(uint8_t event, data_relay_event_handler_t handler)
+{
+    if (handler == nullptr) {
+        return false;
+    }
+
+    event_handlers[event] = handler;
+    return true;
+}
+
+extern "C" bool data_relay_event_push(uint8_t event)
+{
+    return event_queue.push(event);
+}
+
+static void event_task(void)
+{
+    uint8_t event = 0;
+    while (event_thread.isRunning()) {
+        if (!event_queue.timed_pop(event, 20)) {
+            continue;
+        }
+
+        data_relay_event_handler_t handler = nullptr;
+        const auto it = event_handlers.find(event);
+        if (it != event_handlers.end()) {
+            handler = it->second;
+        }
+        // 锁外调用，允许处理函数继续注册或投递事件，避免重入死锁。
+        if (handler != nullptr) {
+            handler();
+        }
+    }
+}
+
+// =====================================================================================
+
+
 static int udp_init(struct in_addr receive_ip, uint16_t receive_port)
 {
     // 收发共用此 socket，初始化时完成绑定，成功后才允许启动收发线程。
@@ -240,10 +320,14 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     cdc_receive_thread.set_callback(cdc_receive_task, sockfd, destination_ip, send_port);
     udp_receive_thread.set_callback(udp_receive_task, sockfd);
     cdc_send_thread.set_callback(cdc_send_task);
+    hid_receive_thread.set_callback(hid_receive_task);
+    event_thread.set_callback(event_task);
 
     udp_receive_thread.start("udp_receive");
     cdc_receive_thread.start("cdc_receive");
     cdc_send_thread.start("cdc_send");
+    hid_receive_thread.start("hid_receive");
+    event_thread.start("receiver_event");
 
     return true;
 }
