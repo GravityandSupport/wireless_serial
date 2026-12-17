@@ -83,14 +83,8 @@ static int submit_write(uint16_t value_handle, const void *data, uint16_t length
     const system_state_t *state = system_state_get();
     uint16_t connection = state->ble_conn_handle;
     int rc = 0;
-    if (!state->ble_host_ready) {
-        rc = BLE_HS_ENOTSYNCED;
-    } else if (!state->ble_connected || connection == BLE_HS_CONN_HANDLE_NONE) {
+    if (connection == BLE_HS_CONN_HANDLE_NONE) {
         rc = BLE_HS_ENOTCONN;
-    } else if (state->ble_connecting) {
-        rc = BLE_HS_EBUSY;
-    } else if (!state->ble_gatt_ready) {
-        rc = BLE_HS_ENOENT;
     } else if (value_handle != state->ble_ipv4_handle &&
                value_handle != state->ble_port_handle &&
                value_handle != state->ble_wifi_ssid_handle &&

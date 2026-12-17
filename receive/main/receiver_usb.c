@@ -26,11 +26,12 @@ static size_t hid_read_index;
 static portMUX_TYPE hid_receive_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t hid_receive_task_handle;
 static _lock_t hid_send_lock;
-esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
+
+bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length)
 {
     if (data_length > RECEIVER_HID_MAX_DATA_SIZE || (data_length != 0 && data == NULL)) {
-        return ESP_ERR_INVALID_ARG;
+        return false;
     }
 
     uint8_t report[RECEIVER_HID_REPORT_SIZE] = {
@@ -41,15 +42,13 @@ esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_cod
         memcpy(report + RECEIVER_HID_HEADER_SIZE, data, data_length);
     }
 
-    _lock_acquire(&hid_send_lock);
-    esp_err_t rc;
+    bool sent;
     if (!tud_hid_ready()) {
-        rc = ESP_ERR_INVALID_STATE;
+        sent = false;
     } else {
-        rc = tud_hid_report(0, report, sizeof(report)) ? ESP_OK : ESP_FAIL;
+        sent = tud_hid_report(0, report, sizeof(report));
     }
-    _lock_release(&hid_send_lock);
-    return rc;
+    return sent;
 }
 
 static void hid_receive_task(void *arg)
@@ -113,10 +112,10 @@ static void hid_receive_task(void *arg)
                             ESP_LOGW(TAG, "Scan event post failed; rc=%s", esp_err_to_name(rc));
                         }
                     }
-                    esp_err_t rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                    bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
                                                         RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
-                    if (rc != ESP_OK) {
-                        ESP_LOGW(TAG, "Scan rejection reply failed; rc=%s", esp_err_to_name(rc));
+                    if (!sent) {
+                        ESP_LOGW(TAG, "Scan rejection reply failed");
                     }
                     break;
                 }
@@ -204,9 +203,9 @@ static void hid_receive_task(void *arg)
                     if (rc != ESP_OK) {
                         uint8_t reply[] = {rc == ESP_ERR_INVALID_STATE ? RECEIVER_HID_OTA_BUSY :
                                            RECEIVER_HID_OTA_FAILED, 0, 0};
-                        esp_err_t reply_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
+                        bool reply_sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
                                               RECEIVER_HID_SUB_OTA_STATUS, reply, sizeof(reply));
-                        ESP_LOGW(TAG, "OTA START rejection reply: %s", esp_err_to_name(reply_rc));
+                        ESP_LOGW(TAG, "OTA START rejection reply submitted=%u", (unsigned)reply_sent);
                     }
                     break;
                 }

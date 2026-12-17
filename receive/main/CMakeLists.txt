@@ -1,7 +1,7 @@
 set(srcs "main.c" 
         "wifi_ap.c" 
         "system_state.c" 
-        "receiver_scan.c" 
+        "receiver_scan.cpp" 
         "receiver_connect.c" 
         "receiver_config.c" 
         "receiver_send.c" 

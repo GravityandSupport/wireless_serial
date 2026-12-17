@@ -4,6 +4,7 @@
 #include <map>
 #include <mutex>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -16,6 +17,13 @@
 
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
+#include "receiver_def.h"
+#include "receiver_events.h"
+#include "system_state.h"
+
+extern "C" {
+#include "receiver_usb.h"
+}
 
 // 这个尽量大一点，因为cdc一次只有64个字节，大数据到来时队列上限低容易丢数据
 constexpr size_t CDC_DATA_QUEUE_CAPACITY = 40; 
@@ -72,7 +80,53 @@ static void hid_receive_task(void)
             continue;
         }
 
-        // HID 数据处理位置，具体命令逻辑待后续接入。
+        // 先检查固定帧头再访问字段；报告尾部允许补零，长度只计算有效数据内容。
+        if (data.size() < RECEIVER_HID_HEADER_SIZE || data[0] != 0xAA || data[1] != 0x55) {
+            continue;
+        }
+        const uint16_t function_code = (static_cast<uint16_t>(data[2]) << 8) | data[3];
+        const uint8_t sub_function_code = data[4];
+        const uint8_t data_length = data[5];
+        if (data_length > RECEIVER_HID_MAX_DATA_SIZE ||
+            data_length > data.size() - RECEIVER_HID_HEADER_SIZE) {
+            continue;
+        }
+        const uint8_t *payload = data.data() + RECEIVER_HID_HEADER_SIZE;
+
+        switch (function_code) {
+        case RECEIVER_HID_FUNC_BLE: //蓝牙事件
+            switch (sub_function_code) { 
+            case RECEIVER_HID_SUB_BLE_SCAN: { // 蓝牙扫描
+                // 实际扫描及结果上报由现有事件处理函数执行，不在 HID 线程中等待。
+                const esp_err_t rc = receiver_events_post(RECEIVER_EVENT_SCAN_BLE);
+                if (rc != ESP_OK) {
+                    ESP_LOGW("data_relay", "Scan event post failed; rc=%s", esp_err_to_name(rc));
+                }
+                break;
+            }
+            case RECEIVER_HID_SUB_BLE_CONNECT: { // 蓝牙连接
+                // 沿用已有 7 字节编码：地址类型 + 原始 MAC，不反转字节或复制结构体填充。
+                if (data_length != 7) {break;}
+                system_state_lock();
+                system_state_t *state = system_state_get();
+                state->await_ble_mac.type = payload[0];
+                std::memcpy(state->await_ble_mac.val, payload + 1, sizeof(state->await_ble_mac.val));
+                system_state_unlock();
+
+                // 先完整保存地址再解锁投递；事件位会合并，处理时读取最新待连接地址。
+                const esp_err_t rc = receiver_events_post(RECEIVER_EVENT_CONNECT_BLE);
+                if (rc != ESP_OK) {
+                    ESP_LOGW("data_relay", "Connection event post failed; rc=%s", esp_err_to_name(rc));
+                }
+                break;
+            }
+            default:
+                break;
+            }
+            break;
+        default:
+            break;
+        }
     }
 }
 
@@ -98,6 +152,7 @@ static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_por
     while (cdc_receive_thread.isRunning()) {
         data.clear();
         if (cdc_data_queue.timed_pop(data, 20)) {
+            // udp_data_queue.push(data);
             const ssize_t sent = sendto(sockfd, data.data(), data.size(),
                                         MSG_DONTWAIT,
                                         reinterpret_cast<const struct sockaddr *>(&destination),
@@ -320,14 +375,23 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     cdc_receive_thread.set_callback(cdc_receive_task, sockfd, destination_ip, send_port);
     udp_receive_thread.set_callback(udp_receive_task, sockfd);
     cdc_send_thread.set_callback(cdc_send_task);
-    hid_receive_thread.set_callback(hid_receive_task);
-    event_thread.set_callback(event_task);
-
+    
     udp_receive_thread.start("udp_receive");
     cdc_receive_thread.start("cdc_receive");
     cdc_send_thread.start("cdc_send");
-    hid_receive_thread.start("hid_receive");
-    event_thread.start("receiver_event");
 
     return true;
+}
+
+extern "C" void data_relay_init(void)
+{
+    // 先等待旧线程退出，再替换回调并启动；保留已有队列及注册的事件处理函数。
+    hid_receive_thread.stop(true);
+    event_thread.stop(true);
+
+    hid_receive_thread.set_callback(hid_receive_task);
+    event_thread.set_callback(event_task);
+
+    hid_receive_thread.start("hid_receive");
+    event_thread.start("receiver_event");
 }

@@ -58,14 +58,9 @@ static void send_wifi_credentials(const char *ssid, const char *pass)
 {
     system_state_lock();
     const system_state_t *state = system_state_get();
-    bool ready = state->ble_host_ready && state->ble_connected && state->ble_gatt_ready;
     uint16_t ssid_handle = state->ble_wifi_ssid_handle;
     uint16_t pass_handle = state->ble_wifi_password_handle;
     system_state_unlock();
-    if (!ready) {
-        ESP_LOGW(TAG, "Wi-Fi configuration skipped; BLE is no longer ready");
-        return;
-    }
 
     if (send_ble_value("SSID", ssid_handle, ssid)) {
         send_ble_value("Password", pass_handle, pass);
@@ -166,11 +161,10 @@ static void handle_send_local_endpoint(void)
 {
     system_state_lock();
     const system_state_t *state = system_state_get();
-    bool ready = state->ble_host_ready && state->ble_connected && state->ble_gatt_ready;
     uint16_t ipv4_handle = state->ble_ipv4_handle;
     uint16_t port_handle = state->ble_port_handle;
     system_state_unlock();
-    if (!ready || ipv4_handle == 0 || port_handle == 0) {
+    if (ipv4_handle == 0 || port_handle == 0) {
         ESP_LOGW(TAG, "Local endpoint write skipped; BLE is not ready");
         return;
     }
@@ -229,26 +223,20 @@ static void handle_connect_ble(void)
     system_state_unlock();
 
     int rc = receiver_connect_device(&address);
+    /* 根据 rc 上报请求失败；实际连接结果仍由连接回调异步上报。 */
     if (rc != 0) {
         ESP_LOGW(TAG, "BLE connection request failed; rc=%d", rc);
         uint8_t status = RECEIVER_HID_CONNECT_FAILED; /* 连接请求失败，使用连接状态宏。 */
-        esp_err_t send_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
-                                                 RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
-        if (send_rc != ESP_OK) {
-            ESP_LOGW(TAG, "BLE connection failure reply failed; rc=%s", esp_err_to_name(send_rc));
-        }
+        receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
     }
 }
 
 static void handle_scan_ble(void)
 {
-    int rc = ble_scan_once(3500);
-    if (rc != 0) {
-        uint8_t status = RECEIVER_HID_SCAN_FAILED;
-        esp_err_t send_rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
-                                                 RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
-        ESP_LOGW(TAG, "Scan request failed; rc=%d HID reply=%s", rc, esp_err_to_name(send_rc));
-    }
+    int rc = ble_scan_once(2500);
+    uint8_t status = rc == 0 ? RECEIVER_HID_SCAN_STARTED : RECEIVER_HID_SCAN_FAILED;
+    receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+                                             RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
 }
 
 const char hello_logo[] = {

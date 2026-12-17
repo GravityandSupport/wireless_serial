@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+// 普通任务串行调用，初始化 HID 接收和事件线程；须在系统状态、事件组就绪后启用 USB 前调用。
+void data_relay_init(void);
+
 // 事件处理函数在事件线程中串行执行，应避免长时间阻塞。
 typedef void (*data_relay_event_handler_t)(void);
 

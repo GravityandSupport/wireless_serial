@@ -128,7 +128,7 @@ stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/
   `02` 在设备→主机方向表示发现设备，在主机→设备方向表示连接请求，按方向区分。
 - 当前扫描结果 addr 采用 7 字节：地址类型 1 字节 + `val[0..5]` 共 6 字节，
   MAC 使用 NimBLE 低字节在前顺序，显式序列化，不发送结构体填充。
-  指定地址连接的业务解析尚未接入，后续需与此地址约定对齐。
+  `data_relay.cpp` 的连接命令解析沿用此约定，要求恰好 7 字节，不反转地址。
 - Wi-Fi MAC 的长度、编码及字节顺序尚未确定。
 
 ## AP 启动事件与凭据
@@ -150,32 +150,37 @@ stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/
 
 ## 固件发送接口
 
-声明及功能码宏位于 `receive/main/receiver_usb.h`，实现位于 `receive/main/receiver_usb.c`：
+发送接口声明位于 `receive/main/receiver_usb.h`，实现位于 `receive/main/receiver_usb.c`。
+BLE 主功能码及其子功能码集中定义在 `receive/main/receiver_def.h`，由 `receiver_usb.h`
+包含以兼容现有引用；其他功能码暂保留原定义位置：
 
 ```c
-esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
+bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length);
 ```
 
+`data_relay.cpp` 的 HID 队列解析按主功能码、子功能码嵌套分发：`2001/01`
+要求无数据并投递扫描事件；`2001/02` 将 7 字节地址保存到 `await_ble_mac`，
+解锁后投递连接事件。短帧、错误帧头、声明数据超过实际长度/58 字节及命令参数长度
+不符的报告不执行业务；允许固定报告尾部补零。本次仅实现这两个分支，其他命令不新增处理。
+
 | 返回值 | 含义 |
 | --- | --- |
-| `ESP_OK` | 报告已提交 USB 协议栈，不代表 PC 已接收或处理 |
-| `ESP_ERR_INVALID_ARG` | 数据超过 58 字节，或非零长度时数据指针为 NULL |
-| `ESP_ERR_INVALID_STATE` | USB HID 未就绪或 IN 端点忙 |
-| `ESP_FAIL` | USB HID 报告提交失败 |
+| `true` | 报告已提交 USB 协议栈，不代表 PC 已接收或处理 |
+| `false` | 参数无效、USB HID 未就绪、IN 端点忙或报告提交失败 |
 
 普通任务调用，不可在 ISR 中使用。接口不等待端点、不自动重试。
 例如上报扫描启动成功：
 
 ```c
 uint8_t status = 0x00;
-esp_err_t rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
 ```
 
 AP 启动成功的无数据上报：
 
 ```c
-esp_err_t rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_WIFI, RECEIVER_HID_SUB_WIFI_AP_STARTED, NULL, 0);
+bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_WIFI, RECEIVER_HID_SUB_WIFI_AP_STARTED, NULL, 0);
 ```
 
 功能码宏按主功能及所属子功能分组定义：

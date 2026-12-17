@@ -31,26 +31,27 @@ static esp_err_t send_status(uint8_t status, uint16_t allowance)
     uint8_t data[] = {status, (uint8_t)(allowance >> 8), (uint8_t)allowance};
     TickType_t start = xTaskGetTickCount();
     TickType_t next_warning = 0;
-    esp_err_t rc;
+    bool sent;
     ESP_LOGI(TAG, "HID status submit: status=0x%02X credit=%u", status, (unsigned)allowance);
     do {
-        rc = receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_STATUS,
+        sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_STATUS,
                                    data, sizeof(data));
-        if (rc == ESP_OK) {
+        if (sent) {
             ESP_LOGI(TAG, "HID status queued: status=0x%02X credit=%u", status, (unsigned)allowance);
             return ESP_OK;
         }
         /* 端点忙时只每秒提示一次，不在 10 ms 重试循环中刷屏。 */
         TickType_t elapsed = xTaskGetTickCount() - start;
         if (elapsed >= next_warning) {
-            ESP_LOGW(TAG, "HID status waiting: status=0x%02X rc=%s elapsed_ms=%" PRIu32,
-                     status, esp_err_to_name(rc), (uint32_t)(elapsed * portTICK_PERIOD_MS));
+            ESP_LOGW(TAG, "HID status waiting: status=0x%02X elapsed_ms=%" PRIu32,
+                     status, (uint32_t)(elapsed * portTICK_PERIOD_MS));
             next_warning = elapsed + pdMS_TO_TICKS(1000);
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     } while ((TickType_t)(xTaskGetTickCount() - start) < pdMS_TO_TICKS(OTA_TIMEOUT_MS));
-    ESP_LOGE(TAG, "HID status timeout: status=0x%02X rc=%s", status, esp_err_to_name(rc));
-    return rc;
+    ESP_LOGE(TAG, "HID status timeout: status=0x%02X", status);
+    /* HID 布尔接口不再区分底层失败原因，重试耗尽后向 OTA 流程返回通用失败。 */
+    return ESP_FAIL;
 }
 
 esp_err_t receiver_ota_start(void)

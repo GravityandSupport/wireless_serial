@@ -150,7 +150,9 @@ def handle_received_report(report):
             message = f"OTA 状态无效，期望 3 字节：{data.hex(' ')}"
     else:
         message = f"未知主功能：{data.hex(' ')}"
-    if data[0] != OTA_READY and data[0] != OTA_PAUSED and data[0] != OTA_SUCCESS:
+    # 仅隐藏合法 OTA 状态，不能把 BLE 地址类型 0/1 当作 OTA 状态过滤。
+    if not (function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_STATUS
+            and len(data) == 3 and data[0] in (OTA_READY, OTA_PAUSED, OTA_SUCCESS)):
         print(f"{prefix} {message}", flush=True)
     return function_code, sub_function_code, data
 

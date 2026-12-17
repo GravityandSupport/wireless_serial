@@ -1,26 +1,15 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
+#include "receiver_def.h"
 
 #define RECEIVER_HID_REPORT_SIZE 64 /* 固定 HID 报告字节数，无 Report ID；有效帧后的字节补零。 */
 #define RECEIVER_HID_HEADER_SIZE 6  /* 帧头 2 + 主功能码 2 + 子功能码 1 + 数据长度 1。 */
 #define RECEIVER_HID_MAX_DATA_SIZE (RECEIVER_HID_REPORT_SIZE - RECEIVER_HID_HEADER_SIZE) /* 单帧最多 58 字节数据。 */
-
-/* 主功能码：BLE 扫描、指定地址连接及其结果上报。 */
-#define RECEIVER_HID_FUNC_BLE 0x2001
-/* PC→设备：启动一次扫描，无数据；设备→PC：单字节扫描状态。
- * 状态：00 启动成功，01 扫描完成，02 重复启动，03 启动失败。
- */
-#define RECEIVER_HID_SUB_BLE_SCAN 0x01
-/* 设备→PC：发现设备，上报 addr；当前数据为地址类型 1 字节 + NimBLE 顺序 MAC 6 字节。 */
-#define RECEIVER_HID_SUB_BLE_DEVICE_FOUND 0x02
-/* PC→设备：发送待连接的 BLE 地址；与设备上报的 02 通过通讯方向区分。 */
-#define RECEIVER_HID_SUB_BLE_CONNECT 0x02
-/* 设备→PC：单字节连接状态，00 成功，01 失败，02 设备不匹配将断开，03 已断开。 */
-#define RECEIVER_HID_SUB_BLE_CONNECT_RESULT 0x03
 
 /* 主功能码：PC→设备设置 AP 参数；设备→PC 上报 AP 状态及接入设备信息。 */
 #define RECEIVER_HID_FUNC_WIFI 0x2002
@@ -67,12 +56,11 @@
 /* 普通任务调用，不可在 ISR 中调用；通过 USB HID 向 PC 发送协议帧。
  * 帧格式：AA 55 功能码高字节 功能码低字节 子功能码 数据长度 数据，尾部补零。
  * data_length 为数据内容字节数；为 0 时 data 可以为 NULL。
- * ESP_OK 仅表示报告已提交给 USB 协议栈，不表示 PC 已收到或处理。
- * 长度超过 58 或非零长度配 NULL 返回 ESP_ERR_INVALID_ARG；
- * USB 未就绪/端点忙返回 ESP_ERR_INVALID_STATE；提交失败返回 ESP_FAIL。
+ * true 仅表示报告已提交给 USB 协议栈，不表示 PC 已收到或处理。
+ * 长度超过 58、非零长度配 NULL、USB 未就绪/端点忙或提交失败均返回 false。
  * 不等待、不重试、不分包；调用方按需重试。
  */
-esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
+bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length);
 
 /* Call once at boot. Native USB: GPIO19 D-, GPIO20 D+.
