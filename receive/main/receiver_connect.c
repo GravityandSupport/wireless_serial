@@ -71,6 +71,7 @@ static int config_descriptor_found(uint16_t handle, const struct ble_gatt_error 
         int rc = ble_gattc_write_flat(handle, cccd, enable, sizeof(enable), NULL, arg);
         if (rc == 0){
             receiver_events_post(RECEIVER_EVENT_BLE_READY);
+            send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
         }
     }
     return 0;
@@ -113,28 +114,25 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
         return 0;
     }
     int status = error->status;
-    if (status == BLE_HS_EDONE) { // 特征发现完毕
-        status = 0;
-        for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i) {
-            if (*handles[i] == 0) {
-                status = BLE_HS_ENOENT;
-                break;
-            }
+    for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i) {
+        if (*handles[i] == 0) {
+            status = BLE_HS_ENOENT;
+            break;
         }
-        if (status == 0) {
-            ESP_LOGI(TAG, "All seven characteristics discovered");
-            system_state_lock();
-            uint16_t value_handle = system_state_get()->ble_config_handle;
-            uint16_t end_handle = system_state_get()->ble_service_end_handle;
-            system_state_unlock();
-            /* 通用配置位于服务最后；实际发现 CCCD，不依赖描述符与值句柄的相对偏移。 */
-            status = ble_gattc_disc_all_dscs(handle, value_handle, end_handle, config_descriptor_found, arg);
-        } else {
-            ESP_LOGW(TAG, "Some characteristics not found; status=%d", status);
-        }
-        if (status == 0){
-            send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
-        }else {
+    }    
+    if (error->status != BLE_HS_EDONE || status != 0){
+        ESP_LOGW(TAG, "Some characteristics not found; status=%d", status);
+        send_connection_status(RECEIVER_HID_CONNECT_MISMATCH); // 不匹配，主动断开
+        ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    } else { // 特征发现完毕
+        ESP_LOGI(TAG, "All seven characteristics discovered");
+        system_state_lock();
+        uint16_t value_handle = system_state_get()->ble_config_handle;
+        uint16_t end_handle = system_state_get()->ble_service_end_handle;
+        system_state_unlock();
+        /* 通用配置位于服务最后；实际发现 CCCD，不依赖描述符与值句柄的相对偏移。 */
+        int rc = ble_gattc_disc_all_dscs(handle, value_handle, end_handle, config_descriptor_found, arg);
+        if (rc != 0){
             send_connection_status(RECEIVER_HID_CONNECT_MISMATCH); // 不匹配，主动断开
             ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
         }
@@ -162,7 +160,9 @@ static int service_found(uint16_t handle, const struct ble_gatt_error *error,
     uint16_t end = state->ble_service_end_handle;
     system_state_unlock();
     if (error->status != BLE_HS_EDONE || start == 0) {
-        send_connection_status(RECEIVER_HID_CONNECT_FAILED); // 连接失败
+        /* 服务发现已完成但没有目标 UUID，属于设备不匹配；由断开回调清理状态。 */
+        send_connection_status(RECEIVER_HID_CONNECT_MISMATCH);
+        ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
     } else {
         int rc = ble_gattc_disc_all_chrs(handle, start, end, characteristic_found, arg);
         if (rc != 0) {
