@@ -62,7 +62,10 @@ static int config_descriptor_found(uint16_t handle, const struct ble_gatt_error 
     int status = error->status;
     if (status != BLE_HS_EDONE || cccd == 0) {
         send_connection_status(RECEIVER_HID_CONNECT_MISMATCH); // 不匹配，主动断开
-        ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (terminate_rc != 0) {
+            ESP_LOGW(TAG, "请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+        }
     } else {
         /* CCCD 按 ATT 规范为小端；0x0002 开启 indication。业务端口仍使用大端。 */
         const uint8_t enable[] = {2, 0};
@@ -70,6 +73,12 @@ static int config_descriptor_found(uint16_t handle, const struct ble_gatt_error 
         if (rc == 0){
             receiver_events_post(RECEIVER_EVENT_BLE_READY);
             send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
+        } else {
+            send_connection_status(RECEIVER_HID_CONNECT_FAILED); // 订阅请求失败，主动断开
+            int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (terminate_rc != 0) {
+                ESP_LOGW(TAG, "订阅请求失败后请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+            }
         }
     }
     return 0;
@@ -121,7 +130,10 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
     if (error->status != BLE_HS_EDONE || status != 0){
         ESP_LOGW(TAG, "Some characteristics not found; status=%d", status);
         send_connection_status(RECEIVER_HID_CONNECT_MISMATCH); // 不匹配，主动断开
-        ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (terminate_rc != 0) {
+            ESP_LOGW(TAG, "请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+        }
     } else { // 特征发现完毕
         ESP_LOGI(TAG, "All seven characteristics discovered");
         system_state_lock();
@@ -132,7 +144,10 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
         int rc = ble_gattc_disc_all_dscs(handle, value_handle, end_handle, config_descriptor_found, arg);
         if (rc != 0){
             send_connection_status(RECEIVER_HID_CONNECT_MISMATCH); // 不匹配，主动断开
-            ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (terminate_rc != 0) {
+                ESP_LOGW(TAG, "请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+            }
         }
     }
     return 0;
@@ -160,11 +175,18 @@ static int service_found(uint16_t handle, const struct ble_gatt_error *error,
     if (error->status != BLE_HS_EDONE || start == 0) {
         /* 服务发现已完成但没有目标 UUID，属于设备不匹配；由断开回调清理状态。 */
         send_connection_status(RECEIVER_HID_CONNECT_MISMATCH);
-        ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+        if (terminate_rc != 0) {
+            ESP_LOGW(TAG, "请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+        }
     } else {
         int rc = ble_gattc_disc_all_chrs(handle, start, end, characteristic_found, arg);
         if (rc != 0) {
-            send_connection_status(RECEIVER_HID_CONNECT_FAILED); // 连接失败
+            send_connection_status(RECEIVER_HID_CONNECT_FAILED); // 特征发现请求失败，主动断开
+            int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+            if (terminate_rc != 0) {
+                ESP_LOGW(TAG, "特征发现请求失败后请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+            }
         }
     }
     return 0;
@@ -189,7 +211,12 @@ static int connection_gap_event(struct ble_gap_event *event, void *arg)
             int rc = ble_gattc_disc_svc_by_uuid(event->connect.conn_handle,
                                                &service_uuid.u, service_found, arg);
             if (rc != 0) {
-                send_connection_status(RECEIVER_HID_CONNECT_FAILED); // 连接失败
+                send_connection_status(RECEIVER_HID_CONNECT_FAILED); // 服务发现请求失败，主动断开
+                int terminate_rc = ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                if (terminate_rc != 0) {
+                    ESP_LOGW(TAG, "服务发现请求失败后请求断开 BLE 连接失败; handle=%u rc=%d",
+                             (unsigned)event->connect.conn_handle, terminate_rc);
+                }
             }
         }
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
@@ -216,7 +243,7 @@ int receiver_connect_device(const ble_addr_t *address)
     if (handle != BLE_HS_CONN_HANDLE_NONE) {
         int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
         if (terminate_rc != 0) {
-            ESP_LOGW(TAG, "Failed to terminate current BLE connection; rc=%d", terminate_rc);
+            ESP_LOGW(TAG, "请求断开当前 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
         }
         // 等待蓝牙断开，暂未实现
     }
