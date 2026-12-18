@@ -39,11 +39,6 @@ static void send_connection_status(uint8_t status)
     receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
 }
 
-static bool same_address(const ble_addr_t *a, const ble_addr_t *b)
-{
-    return a->type == b->type && memcmp(a->val, b->val, sizeof(a->val)) == 0;
-}
-
 /*
 error->status == 0 且 dsc != NULL：发现一个描述符
     dsc->handle：描述符句柄
@@ -65,7 +60,10 @@ static int config_descriptor_found(uint16_t handle, const struct ble_gatt_error 
     uint16_t cccd = state->ble_config_cccd_handle;
     system_state_unlock();
     int status = error->status;
-    if (status == BLE_HS_EDONE && cccd != 0) {
+    if (status != BLE_HS_EDONE || cccd == 0) {
+        send_connection_status(RECEIVER_HID_CONNECT_MISMATCH); // 不匹配，主动断开
+        ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    } else {
         /* CCCD 按 ATT 规范为小端；0x0002 开启 indication。业务端口仍使用大端。 */
         const uint8_t enable[] = {2, 0};
         int rc = ble_gattc_write_flat(handle, cccd, enable, sizeof(enable), NULL, arg);
