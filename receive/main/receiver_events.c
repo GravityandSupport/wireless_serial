@@ -16,38 +16,15 @@
 #include "esp_random.h"
 #include "esp_wifi.h"
 
-#define BLE_WRITE_WAIT_MS 1000
-
 static const char *TAG = "receiver_events";
 static EventGroupHandle_t event_group;
 static EventBits_t handled_events;
 
-/* 超时不取消 GATT 请求，静态上下文须保留至迟到回调完成。
- * 仅事件任务使用；上次完成前不允许复用，避免不同消息互相覆盖。
- */
-static receiver_ble_send_context_t send_context;
-
 static bool send_ble_value(const char *name, uint16_t handle, const char *value)
 {
-    int rc = receiver_ble_send(handle, value, (uint16_t)strlen(value), &send_context);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "%s write request failed; rc=%d", name, rc);
-        return false;
-    }
-
-    rc = receiver_ble_send_wait(&send_context, BLE_WRITE_WAIT_MS);
-    if (rc == BLE_HS_ETIMEOUT) {
-        ESP_LOGW(TAG, "%s write wait timed out after %d ms", name, BLE_WRITE_WAIT_MS);
-        return false;
-    }
-
-    if (rc != 0) {
-        ESP_LOGW(TAG, "%s write wait failed; rc=%d", name, rc);
-        return false;
-    }
-    
-    if (send_context.status != 0) {
-        ESP_LOGW(TAG, "%s write failed; status=%d", name, send_context.status);
+    /* 新接口内部等待写入结果，直接使用布尔返回值，不再重复等待旧上下文。 */
+    if (!receiver_ble_send_data(handle, value, (uint16_t)strlen(value))) {
+        ESP_LOGW(TAG, "%s write failed", name);
         return false;
     }
     ESP_LOGI(TAG, "%s write succeeded", name);

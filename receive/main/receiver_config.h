@@ -7,8 +7,7 @@
 void receiver_config_receive(uint16_t connection, struct os_mbuf *om);
 /* 普通任务读取通用配置特征，异步结果复用接收解析路径；返回 NimBLE 错误码。 */
 int receiver_config_read(void);
-/* 普通任务通用写入口，自动组帧；受协商 MTU 限制，不拆帧。
- * context 生命周期遵循 receiver_ble_send；当前不实现任何波特率命令。 */
-int receiver_config_write(uint8_t function, const uint8_t *data, uint8_t length,
-                          receiver_ble_send_context_t *context);
+/* 普通任务同步写入，自动组帧；成功返回 true，提交失败、写入失败或等待超时返回 false。
+ * 使用发送接口内部的 100 ms 等待，不可在 NimBLE 主机回调中调用；不拆帧，不实现波特率命令。 */
+bool receiver_config_write(uint8_t function, const uint8_t *data, uint8_t length);
 #endif

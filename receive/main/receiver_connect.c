@@ -120,7 +120,7 @@ static int characteristic_found(uint16_t handle, const struct ble_gatt_error *er
         }
         return 0;
     }
-    int status = error->status;
+    int status = 0;
     for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i) {
         if (*handles[i] == 0) {
             status = BLE_HS_ENOENT;

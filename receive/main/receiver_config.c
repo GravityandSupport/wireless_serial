@@ -74,14 +74,13 @@ int receiver_config_read(void)
     return ble_gattc_read(connection, handle, config_read_complete, NULL);
 }
 
-int receiver_config_write(uint8_t function, const uint8_t *data, uint8_t length,
-                          receiver_ble_send_context_t *context)
+bool receiver_config_write(uint8_t function, const uint8_t *data, uint8_t length)
 {
-    if (!data && length) return BLE_HS_EINVAL;
+    if (!data && length) return false;
     uint8_t frame[BLE_CONFIG_FRAME_MAX];
     size_t frame_length = ble_config_build(frame, function, data, length);
     system_state_lock();
     uint16_t handle = system_state_get()->ble_config_handle;
     system_state_unlock();
-    return receiver_ble_send(handle, frame, frame_length, context);
+    return receiver_ble_send_data(handle, frame, (uint16_t)frame_length);
 }
