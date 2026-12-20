@@ -96,6 +96,8 @@ static void handle_start_udp(void)
     system_state_unlock();
     remote_ip[sizeof(remote_ip) - 1] = '\0';
 
+    ESP_LOGI(TAG, "Start UDP; local_port=%u remote=%s:%u",
+             (unsigned)local_port, remote_ip, (unsigned)remote_port);
     /* 状态中没有本地 IP，监听所有网卡；初始化会等待旧线程退出，不能持有状态锁调用。 */
     if (!data_relay_udp_init("0.0.0.0", local_port, remote_ip, remote_port)) {
         ESP_LOGE(TAG, "Failed to initialize data relay; local_port=%u remote=%s:%u",

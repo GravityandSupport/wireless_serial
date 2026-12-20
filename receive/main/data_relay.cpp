@@ -481,6 +481,9 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     cdc_receive_thread.start("cdc_receive");
     cdc_send_thread.start("cdc_send");
 
+    ESP_LOGI("data_relay", "Data relay initialized; local=%s:%u remote=%s:%u",
+             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port);
+
     return true;
 }
 
