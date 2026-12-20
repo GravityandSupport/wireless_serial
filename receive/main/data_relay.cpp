@@ -1,8 +1,6 @@
 #include "data_relay.h"
 
 #include <vector>
-#include <map>
-#include <mutex>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -13,13 +11,14 @@
 
 #include "ThreadSafeBoundedQueue.h"
 #include "safe_thread.h"
-#include "outLog.h"
 
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
 #include "receiver_def.h"
 #include "receiver_events.h"
 #include "system_state.h"
+#include "receiver_connect.h"
+#include "receiver_send.h"
 
 extern "C" {
 #include "receiver_usb.h"
@@ -49,9 +48,6 @@ constexpr size_t EVENT_QUEUE_CAPACITY = 10;
 ThreadSafeBoundedQueue<uint8_t> event_queue(
     EVENT_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
-
-// 注册和查询共用一把锁；先构造注册表及锁，确保事件线程先退出再销毁它们。
-static std::map<uint8_t, data_relay_event_handler_t> event_handlers;
 
 SafeThread cdc_receive_thread;
 SafeThread udp_receive_thread;
@@ -275,14 +271,31 @@ static void cdc_send_task(void)
 
 // =====================================================================================
 
-extern "C" bool data_relay_event_register(uint8_t event, data_relay_event_handler_t handler)
+static void handle_write_cccd(void)
 {
-    if (handler == nullptr) {
-        return false;
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    const uint16_t connection = state->ble_conn_handle;
+    const uint16_t cccd = state->ble_config_cccd_handle;
+    system_state_unlock();
+    if (connection == BLE_HS_CONN_HANDLE_NONE || cccd == 0) {
+        return;
     }
 
-    event_handlers[event] = handler;
-    return true;
+    // CCCD 使用 ATT 小端 0x0002；只在事件线程中等待确认，不持有系统状态锁。
+    const uint8_t enable[] = {2, 0};
+    const bool sent = receiver_ble_send_data(cccd, enable, sizeof(enable));
+
+    if (sent) {
+        receiver_events_post(RECEIVER_EVENT_BLE_READY);
+        send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
+    } else {
+        send_connection_status(RECEIVER_HID_CONNECT_FAILED);
+        const int rc = ble_gap_terminate(connection, BLE_ERR_REM_USER_CONN_TERM);
+        if (rc != 0) {
+            ESP_LOGW("data_relay", "CCCD write failed; terminate failed; handle=%u rc=%d", (unsigned)connection, rc);
+        }
+    }
 }
 
 extern "C" bool data_relay_event_push(uint8_t event)
@@ -298,14 +311,13 @@ static void event_task(void)
             continue;
         }
 
-        data_relay_event_handler_t handler = nullptr;
-        const auto it = event_handlers.find(event);
-        if (it != event_handlers.end()) {
-            handler = it->second;
-        }
-        // 锁外调用，允许处理函数继续注册或投递事件，避免重入死锁。
-        if (handler != nullptr) {
-            handler();
+        // 固定事件直接分发到本文件处理函数，不再维护动态注册表。
+        switch (event) {
+        case RECEIVER_EVENT_WRITE_CCCD:
+            handle_write_cccd();
+            break;
+        default:
+            break;
         }
     }
 }
@@ -385,7 +397,7 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
 
 extern "C" void data_relay_init(void)
 {
-    // 先等待旧线程退出，再替换回调并启动；保留已有队列及注册的事件处理函数。
+    // 先等待旧线程退出，再替换回调并启动；保留已有队列内容。
     hid_receive_thread.stop(true);
     event_thread.stop(true);
 

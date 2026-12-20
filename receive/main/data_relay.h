@@ -11,15 +11,8 @@ extern "C" {
 // 普通任务串行调用，初始化 HID 接收和事件线程；须在系统状态、事件组就绪后启用 USB 前调用。
 void data_relay_init(void);
 
-// 事件处理函数在事件线程中串行执行，应避免长时间阻塞。
-typedef void (*data_relay_event_handler_t)(void);
-
-// 普通任务调用；空回调返回 false，同一事件重复注册会替换原回调。
-// 回调须持续有效；替换不会等待已取出的旧回调执行完成。
-bool data_relay_event_register(uint8_t event, data_relay_event_handler_t handler);
-
-// 普通任务调用；成功仅表示已入队，未注册事件、队列满或关闭时返回 false。
-// 消费时使用最新注册的回调，事件编号不能按位或组合投递。
+// 普通任务调用；成功仅表示已入队，队列满或关闭时返回 false。
+// 事件编号在 receiver_def.h 定义，不能按位或组合投递；未知事件消费时忽略。
 bool data_relay_event_push(uint8_t event);
 
 // 将一份 HID 报告复制入队；普通任务调用，调用期间数据须保持有效且不变。

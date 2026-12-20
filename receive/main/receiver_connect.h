@@ -10,6 +10,9 @@ extern "C" {
 /* 在 NimBLE 初始化后、主机任务启动前调用一次。 */
 void receiver_connect_init(void);
 
+/* 通过 HID 上报连接状态；调用前必须释放系统状态锁，不等待主机接收。 */
+void send_connection_status(uint8_t status);
+
 /* 普通业务任务调用，不可在 NimBLE 主机回调中阻塞等待；地址包含扫描列表中的 MAC 和地址类型。
  * 已连接时先请求断开，每隔 10 ms 轮询一次，最多 10 次；断开后继续检查并连接。
  * 0 仅表示已接受；最终结果记录在 system_state_t.ble_connect_status 中。

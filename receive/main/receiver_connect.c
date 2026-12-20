@@ -10,6 +10,7 @@
 #include "receiver_usb.h"
 #include "host/ble_att.h"
 #include "receiver_config.h"
+#include "data_relay.h"
 
 static const char *TAG = "receiver_connect";
 /* 与 transmit/main/gatt_svr.c 的 gatt_svr_svc_uuid 保持一致。 */
@@ -34,7 +35,7 @@ static const ble_uuid128_t characteristic_uuids[] = {
 };
 
 /* 复用连接状态上报，调用前必须释放系统状态锁；提交失败只记录日志。 */
-static void send_connection_status(uint8_t status)
+void send_connection_status(uint8_t status)
 {
     receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
 }
@@ -67,17 +68,13 @@ static int config_descriptor_found(uint16_t handle, const struct ble_gatt_error 
             ESP_LOGW(TAG, "请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
         }
     } else {
-        /* CCCD 按 ATT 规范为小端；0x0002 开启 indication。业务端口仍使用大端。 */
-        const uint8_t enable[] = {2, 0};
-        int rc = ble_gattc_write_flat(handle, cccd, enable, sizeof(enable), NULL, arg);
-        if (rc == 0){
-            receiver_events_post(RECEIVER_EVENT_BLE_READY);
-            send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
-        } else {
-            send_connection_status(RECEIVER_HID_CONNECT_FAILED); // 订阅请求失败，主动断开
+        /* 主机回调只投递事件；阻塞等待写入确认必须交给独立事件线程，避免阻塞回调。 */
+        if (!data_relay_event_push(RECEIVER_EVENT_WRITE_CCCD)) {
+            ESP_LOGW(TAG, "CCCD write event enqueue failed");
+            send_connection_status(RECEIVER_HID_CONNECT_FAILED);
             int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
             if (terminate_rc != 0) {
-                ESP_LOGW(TAG, "订阅请求失败后请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+                ESP_LOGW(TAG, "CCCD 事件入队失败后请求断开 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
             }
         }
     }
