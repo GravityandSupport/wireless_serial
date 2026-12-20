@@ -9,9 +9,6 @@
 extern "C" {
 #endif
 
-/* 连接及 GATT 特征发现均成功，可以下发 Wi-Fi 配置。 */
-#define RECEIVER_EVENT_BLE_READY ((EventBits_t)1U << 0)
-
 /* 通过 BLE 发送本地 AP 接口 IPv4 和 system_state_t.local_port。
  * 投递前须启动 AP、完成 BLE 特征发现并配置非零 local_port。
  */
@@ -32,12 +29,6 @@ extern "C" {
  * 事件位不携带数据，快速连续变化可能合并，处理函数读取的是最新状态。
  */
 #define RECEIVER_EVENT_CDC_DTR_RTS_CHANGED ((EventBits_t)1U << 5)
-
-/* 按当前凭据模式启动 AP；已启动时先停止再启动，成功后继续 BLE 配网下发。 */
-#define RECEIVER_EVENT_START_AP ((EventBits_t)1U << 6)
-
-/* 读取 Wi-Fi 驱动当前 AP 配置，通过 BLE 下发实际 SSID 和密码；不读取待应用的自定义值。 */
-#define RECEIVER_EVENT_SEND_WIFI_CREDENTIALS ((EventBits_t)1U << 7)
 
 /* BLE 端点变化后刷新 CDC→UDP 目标；不重启本地监听，不清空已有队列。 */
 #define RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT ((EventBits_t)1U << 8)

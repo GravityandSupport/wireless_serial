@@ -9,10 +9,10 @@
 #include "receiver_scan.h"
 #include "receiver_send.h"
 #include "data_relay.h"
+#include "receiver_def.h"
 #include "receiver_usb.h"
 #include "system_state.h"
 #include "wifi_ap.h"
-#include "wifi_credentials.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
 
@@ -31,52 +31,6 @@ static bool send_ble_value(const char *name, uint16_t handle, const char *value)
     return true;
 }
 
-static void send_wifi_credentials(const char *ssid, const char *pass)
-{
-    system_state_lock();
-    const system_state_t *state = system_state_get();
-    uint16_t ssid_handle = state->ble_wifi_ssid_handle;
-    uint16_t pass_handle = state->ble_wifi_password_handle;
-    system_state_unlock();
-
-    if (send_ble_value("SSID", ssid_handle, ssid)) {
-        send_ble_value("Password", pass_handle, pass);
-    }
-}
-
-static void handle_send_wifi_credentials(void)
-{
-    wifi_config_t config = {0};
-    esp_err_t rc = esp_wifi_get_config(WIFI_IF_AP, &config);
-    if (rc != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to read current AP configuration; rc=%s", esp_err_to_name(rc));
-        memset(&config, 0, sizeof(config));
-        return;
-    }
-    /* 驱动中的 SSID 最多 32 字节，满长度时不保证含 NUL；本地缓冲额外预留终止符。 */
-    size_t ssid_length = config.ap.ssid_len;
-    if (ssid_length == 0) {
-        ssid_length = strnlen((const char *)config.ap.ssid, sizeof(config.ap.ssid));
-    }
-    if (ssid_length > WIFI_SSID_MAX) {
-        ESP_LOGW(TAG, "Invalid current AP SSID length: %u", (unsigned)ssid_length);
-        memset(&config, 0, sizeof(config));
-        return;
-    }
-    char ssid[WIFI_SSID_MAX + 1] = {0};
-    char pass[WIFI_PASSWORD_MAX + 1] = {0};
-    memcpy(ssid, config.ap.ssid, ssid_length);
-    memcpy(pass, config.ap.password, sizeof(config.ap.password));
-    memset(&config, 0, sizeof(config));
-    if (wifi_credentials_valid(ssid, pass)) {
-        /* 使用驱动当前配置，不覆盖系统状态中的待应用自定义配置。 */
-        send_wifi_credentials(ssid, pass);
-    } else {
-        ESP_LOGW(TAG, "Current AP credentials are invalid; skipping BLE write");
-    }
-    memset(pass, 0, sizeof(pass));
-}
-
 /* 首次使用时生成四位端口，后续复用；不因重复下发更换已由 UDP 监听的端口。 */
 static uint16_t ensure_local_port(void)
 {
@@ -88,50 +42,6 @@ static uint16_t ensure_local_port(void)
     uint16_t port = state->local_port;
     system_state_unlock();
     return port;
-}
-
-static void handle_start_ap(void)
-{
-    char ssid[WIFI_SSID_MAX + 1];
-    char pass[WIFI_PASSWORD_MAX + 1];
-    system_state_lock();
-    const system_state_t *state = system_state_get();
-    if (state->use_custom_wifi_credentials) {
-        memcpy(ssid, state->ssid, sizeof(ssid));
-        memcpy(pass, state->pass, sizeof(pass));
-    } else {
-        memcpy(ssid, state->auto_ssid, sizeof(state->auto_ssid));
-        memcpy(pass, state->auto_pass, sizeof(state->auto_pass));
-    }
-    system_state_unlock();
-    /* 无效自定义配置不停止已有 AP；Wi-Fi 启停及 BLE 等待都不能持系统状态锁。 */
-    if (!wifi_credentials_valid(ssid, pass)) {
-        ESP_LOGW(TAG, "AP start skipped; invalid custom SSID/password");
-        memset(pass, 0, sizeof(pass));
-        return;
-    }
-    esp_err_t rc = receiver_wifi_ap_stop(); /* 幂等接口，未启动时无操作。 */
-    if (rc == ESP_OK) {
-        rc = receiver_wifi_ap_start(ssid, pass);
-    }
-    if (rc == ESP_OK) {
-        /* 由独立事件读取驱动实际配置并下发，避免发送尚未应用的系统状态值。 */
-        rc = receiver_events_post(RECEIVER_EVENT_SEND_WIFI_CREDENTIALS);
-        if (rc != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to post Wi-Fi credentials event; rc=%s", esp_err_to_name(rc));
-        }
-    } else {
-        ESP_LOGW(TAG, "AP restart failed; rc=%s", esp_err_to_name(rc));
-    }
-    memset(pass, 0, sizeof(pass));
-}
-
-static void handle_ble_ready(void)
-{
-    esp_err_t rc = receiver_events_post(RECEIVER_EVENT_START_AP);
-    if (rc != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to post AP start event; rc=%s", esp_err_to_name(rc));
-    }
 }
 
 static void handle_send_local_endpoint(void)
@@ -258,14 +168,11 @@ static const struct {
 } event_handlers[] = {
     /* 旧模块已移除，兼容消费尚在投递的端点刷新事件，不执行操作。 */
     {RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT, NULL},
-    {RECEIVER_EVENT_START_AP, handle_start_ap},
-    {RECEIVER_EVENT_SEND_WIFI_CREDENTIALS, handle_send_wifi_credentials},
     {RECEIVER_EVENT_CDC_DTR_RTS_CHANGED, handle_cdc_dtr_rts_changed},
     {RECEIVER_EVENT_SCAN_BLE, handle_scan_ble},
     {RECEIVER_EVENT_CONNECT_BLE, handle_connect_ble},
     /* 同时收到启动和端点下发事件时，先绑定 UDP 端口再下发。 */
     {RECEIVER_EVENT_START_UDP, handle_start_udp},
-    {RECEIVER_EVENT_BLE_READY, handle_ble_ready},
     {RECEIVER_EVENT_SEND_LOCAL_ENDPOINT, handle_send_local_endpoint},
 };
 

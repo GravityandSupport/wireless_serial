@@ -4,7 +4,6 @@
 #include "freertos/semphr.h"
 #include "esp_err.h"
 #include "host/ble_hs.h"
-#include "esp_random.h"
 
 static system_state_t state = {
     .ble_host_ready = false,
@@ -33,13 +32,6 @@ esp_err_t system_state_init(void){
     if (state_mutex == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    /* 在启动其他任务前生成一次；ASCII '!'..'~' 共 94 个可见字符，包含数字、字母及符号。 */
-    for (size_t i = 0; i < WIFI_AUTO_CREDENTIAL_LENGTH; ++i) {
-        state.auto_ssid[i] = (char)('!' + esp_random() % 94);
-        state.auto_pass[i] = (char)('!' + esp_random() % 94);
-    }
-    state.auto_ssid[WIFI_AUTO_CREDENTIAL_LENGTH] = '\0';
-    state.auto_pass[WIFI_AUTO_CREDENTIAL_LENGTH] = '\0';
     return ESP_OK;
 }
 

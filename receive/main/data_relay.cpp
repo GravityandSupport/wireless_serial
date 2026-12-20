@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "esp_log.h"
+#include "esp_pthread.h"
 #include "lwip/sockets.h"
 
 #include "ThreadSafeBoundedQueue.h"
@@ -19,6 +20,8 @@
 #include "system_state.h"
 #include "receiver_connect.h"
 #include "receiver_send.h"
+#include "wifi_ap.h"
+#include "esp_wifi.h"
 
 extern "C" {
 #include "receiver_usb.h"
@@ -287,7 +290,9 @@ static void handle_write_cccd(void)
     const bool sent = receiver_ble_send_data(cccd, enable, sizeof(enable));
 
     if (sent) {
-        receiver_events_post(RECEIVER_EVENT_BLE_READY);
+        if (!data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+            ESP_LOGW("data_relay", "Failed to enqueue AP start event");
+        }
         send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
     } else {
         send_connection_status(RECEIVER_HID_CONNECT_FAILED);
@@ -295,6 +300,84 @@ static void handle_write_cccd(void)
         if (rc != 0) {
             ESP_LOGW("data_relay", "CCCD write failed; terminate failed; handle=%u rc=%d", (unsigned)connection, rc);
         }
+    }
+}
+
+static void handle_start_ap(void)
+{
+    char ssid[WIFI_SSID_MAX + 1];
+    char pass[WIFI_PASSWORD_MAX + 1];
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    const bool use_custom_credentials = state->use_custom_wifi_credentials;
+    if (use_custom_credentials) {
+        std::memcpy(ssid, state->ssid, sizeof(ssid));
+        std::memcpy(pass, state->pass, sizeof(pass));
+    }
+    system_state_unlock();
+    // 自动模式在每次 AP 事件中生成局部凭据，不占用系统状态，也不持锁生成。
+    if (!use_custom_credentials) {
+        receiver_wifi_ap_generate_credentials(ssid, pass);
+    }
+    // 保持原流程：无效配置不停止 AP，Wi-Fi 启停及事件投递均在状态锁外执行。
+    if (!wifi_credentials_valid(ssid, pass)) {
+        ESP_LOGW("data_relay", "AP start skipped; invalid custom SSID/password");
+        return;
+    }
+    esp_err_t rc = receiver_wifi_ap_stop();
+    if (rc == ESP_OK) {
+        rc = receiver_wifi_ap_start(ssid, pass);
+    }
+    if (rc == ESP_OK) {
+        // 通过中继队列读取并下发驱动实际配置，不再使用原事件组的凭据事件位。
+        if (!data_relay_event_push(RECEIVER_EVENT_SEND_WIFI_CREDENTIALS)) {
+            ESP_LOGW("data_relay", "Failed to enqueue Wi-Fi credentials event");
+        }
+    } else {
+        ESP_LOGW("data_relay", "AP restart failed; rc=%s", esp_err_to_name(rc));
+    }
+}
+
+static void handle_send_wifi_credentials(void)
+{
+    wifi_config_t config = {};
+    const esp_err_t rc = esp_wifi_get_config(WIFI_IF_AP, &config);
+    if (rc != ESP_OK) {
+        ESP_LOGW("data_relay", "Failed to read current AP configuration; rc=%s", esp_err_to_name(rc));
+        return;
+    }
+    // 驱动 SSID 满 32 字节时可能没有 NUL，本地缓冲多留一个字节，沿用原有拷贝边界。
+    size_t ssid_length = config.ap.ssid_len;
+    if (ssid_length == 0) {
+        ssid_length = strnlen(reinterpret_cast<const char *>(config.ap.ssid), sizeof(config.ap.ssid));
+    }
+    if (ssid_length > WIFI_SSID_MAX) {
+        ESP_LOGW("data_relay", "Invalid current AP SSID length: %u", (unsigned)ssid_length);
+        return;
+    }
+    char ssid[WIFI_SSID_MAX + 1] = {};
+    char pass[WIFI_PASSWORD_MAX + 1] = {};
+    std::memcpy(ssid, config.ap.ssid, ssid_length);
+    std::memcpy(pass, config.ap.password, sizeof(config.ap.password));
+    if (wifi_credentials_valid(ssid, pass)) {
+        system_state_lock();
+        const system_state_t *state = system_state_get();
+        const uint16_t ssid_handle = state->ble_wifi_ssid_handle;
+        const uint16_t pass_handle = state->ble_wifi_password_handle;
+        system_state_unlock();
+        // 保持原有顺序：SSID 确认成功后才发送密码，等待期间不持状态锁。
+        if (receiver_ble_send_data(ssid_handle, ssid, static_cast<uint16_t>(std::strlen(ssid)))) {
+            ESP_LOGI("data_relay", "SSID write succeeded");
+            if (receiver_ble_send_data(pass_handle, pass, static_cast<uint16_t>(std::strlen(pass)))) {
+                ESP_LOGI("data_relay", "Password write succeeded");
+            } else {
+                ESP_LOGW("data_relay", "Password write failed");
+            }
+        } else {
+            ESP_LOGW("data_relay", "SSID write failed");
+        }
+    } else {
+        ESP_LOGW("data_relay", "Current AP credentials are invalid; skipping BLE write");
     }
 }
 
@@ -315,6 +398,12 @@ static void event_task(void)
         switch (event) {
         case RECEIVER_EVENT_WRITE_CCCD:
             handle_write_cccd();
+            break;
+        case RECEIVER_EVENT_WIFI_AP:
+            handle_start_ap();
+            break;
+        case RECEIVER_EVENT_SEND_WIFI_CREDENTIALS:
+            handle_send_wifi_credentials();
             break;
         default:
             break;
@@ -405,5 +494,22 @@ extern "C" void data_relay_init(void)
     event_thread.set_callback(event_task);
 
     hid_receive_thread.start("hid_receive");
+
+    // 事件线程需要执行 Wi-Fi 初始化，默认 3072 字节栈不足；仅为该线程扩大栈。
+    esp_pthread_cfg_t previous_config;
+    const esp_err_t config_result = esp_pthread_get_cfg(&previous_config);
+    if (config_result == ESP_ERR_NOT_FOUND) {
+        previous_config = esp_pthread_get_default_config();
+    } else {
+        ESP_ERROR_CHECK(config_result);
+    }
+    esp_pthread_cfg_t event_config = previous_config;
+    if (event_config.stack_size < 8192) {
+        event_config.stack_size = 8192;
+    }
+    event_config.thread_name = "receiver_event";
+    ESP_ERROR_CHECK(esp_pthread_set_cfg(&event_config));
     event_thread.start("receiver_event");
+    // 创建参数属于当前调用任务，及时恢复，避免影响后续创建的其他线程。
+    ESP_ERROR_CHECK(esp_pthread_set_cfg(&previous_config));
 }

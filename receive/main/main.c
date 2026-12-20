@@ -33,7 +33,6 @@
 #include "receiver_connect.h"
 #include "receiver_events.h"
 #include "receiver_scan.h"
-#include "wifi_credentials.h"
 #include "wifi_ap.h"
 #include "system_state.h"
 #include "host/ble_att.h"
@@ -84,6 +83,7 @@ void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+    
     ESP_ERROR_CHECK(system_state_init());
     ESP_ERROR_CHECK(receiver_events_init());
     /* 提前启动中继 HID 消费线程，确保 USB 启用后的首条命令能被处理。 */

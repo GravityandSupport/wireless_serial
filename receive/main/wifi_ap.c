@@ -3,12 +3,13 @@
  * This module uses the AP portion only; no STA uplink or NAPT is started.
  */
 #include "wifi_ap.h"
-#include "wifi_credentials.h"
+#include <string.h>
 #include <sys/lock.h>
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_wifi.h"
 #include "receiver_events.h"
 
@@ -18,6 +19,33 @@ static esp_netif_t *ap_netif;
 static esp_event_handler_instance_t wifi_handler;
 static bool initialized;
 static bool started;
+
+void receiver_wifi_ap_generate_credentials(char *ssid, char *password)
+{
+    if (ssid == NULL || password == NULL) {
+        return;
+    }
+    /* 不保存全局凭据；沿用 ASCII '!'..'~' 的 94 个可见字符及 8 字节长度。 */
+    for (size_t i = 0; i < WIFI_AUTO_CREDENTIAL_LENGTH; ++i) {
+        ssid[i] = (char)('!' + esp_random() % 94);
+        password[i] = (char)('!' + esp_random() % 94);
+    }
+    ssid[WIFI_AUTO_CREDENTIAL_LENGTH] = '\0';
+    password[WIFI_AUTO_CREDENTIAL_LENGTH] = '\0';
+}
+
+bool wifi_credentials_valid(const char *ssid, const char *password)
+{
+    if (ssid == NULL || password == NULL) {
+        return false;
+    }
+    /* 沿用原校验规则，最多读取上限加一个字节，同时确认存在结尾 NUL。 */
+    size_t ssid_len = strnlen(ssid, WIFI_CREDENTIAL_SSID_MAX + 1);
+    size_t pass_len = strnlen(password, WIFI_CREDENTIAL_PASSWORD_MAX + 1);
+    return ssid_len > 0 && ssid_len <= WIFI_CREDENTIAL_SSID_MAX &&
+           (pass_len == 0 || (pass_len >= 8 && pass_len <= 63) ||
+            (pass_len == 64 && strspn(password, "0123456789abcdefABCDEF") == 64));
+}
 
 static void ap_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
