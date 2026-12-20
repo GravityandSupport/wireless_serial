@@ -13,6 +13,8 @@
 #include "data_relay.h"
 
 static const char *TAG = "receiver_connect";
+/* 有界等待旧链路回调，超时保留旧状态，不能带着旧链路继续发起连接。 */
+#define BLE_DISCONNECT_WAIT_MS 5000U
 /* 与 transmit/main/gatt_svr.c 的 gatt_svr_svc_uuid 保持一致。 */
 static const ble_uuid128_t service_uuid = BLE_UUID128_INIT(
     0x81, 0x7d, 0x20, 0xb4, 0x91, 0x63, 0x46, 0xa2,
@@ -221,6 +223,7 @@ static int connection_gap_event(struct ble_gap_event *event, void *arg)
         system_state_t *state = system_state_get();
         system_state_clear_ble_handles_locked();
         system_state_unlock();
+        receiver_events_uint8_push(RECEIVER_WAIT_EVENT_BLE_DISCONNECTED, 0, BLE_DISCONNECT_WAIT_MS);
         send_connection_status(RECEIVER_HID_CONNECT_DISCONNECTED);
     }
     return 0;
@@ -238,14 +241,19 @@ int receiver_connect_device(const ble_addr_t *address)
     system_state_unlock();
 
     if (handle != BLE_HS_CONN_HANDLE_NONE) {
+        uint8_t ignored;
         int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
         if (terminate_rc != 0) {
             ESP_LOGW(TAG, "请求断开当前 BLE 连接失败; handle=%u rc=%d", (unsigned)handle, terminate_rc);
+            return terminate_rc;
         }
-        // 等待蓝牙断开，暂未实现
+        /* 等待失败立即退出，保留旧连接状态，避免尚未确认断开就发起新连接。 */
+        if (!receiver_events_uint8_pop(RECEIVER_WAIT_EVENT_BLE_DISCONNECTED, &ignored, BLE_DISCONNECT_WAIT_MS)) {
+            ESP_LOGW(TAG, "等待 BLE 断开超时; handle=%u", (unsigned)handle);
+            return BLE_HS_ETIMEOUT;
+        }
     }
 
-    /* 只有请求通过全部检查后才清空旧句柄。 */
     system_state_lock();
     system_state_clear_ble_handles_locked();
     state->ble_mac = *address;

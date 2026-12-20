@@ -461,6 +461,7 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
 
     cdc_receive_thread.stop(true);
     udp_receive_thread.stop(true);
+    cdc_send_thread.stop(true);
 
     // 0 也是合法句柄，只有 -1 表示尚未创建或上次初始化失败。
     if (sockfd >= 0) {

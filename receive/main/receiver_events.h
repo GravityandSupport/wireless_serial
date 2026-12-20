@@ -1,6 +1,8 @@
 #ifndef RECEIVER_EVENTS_H
 #define RECEIVER_EVENTS_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -43,12 +45,28 @@ esp_err_t receiver_events_init(void);
  * 事件位不计数、不携带数据：重复事件可能合并，处理时读取最新系统状态。
  * 事件任务取走事件时自动清除相应位；处理过程中产生的事件留待下一轮。
  *
- * 扩展：在本头文件分配新的用户事件位，在 receiver_events.c 的
+ * 扩展：在本头文件分配新的用户事件位，在 receiver_events.cpp 的
  * event_handlers 表中增加处理函数即可，等待掩码会自动汇总。
  * 使用 FreeRTOS 用户事件位，勿占用高 8 位；所有处理函数串行执行，
  * 应采用有界等待，避免长期阻塞后续事件。此事件组由本模块独占消费。
  */
 esp_err_t receiver_events_post(EventBits_t events);
+
+/* 本机按键队列事件：NimBLE 断开回调→连接任务，值无效（填 0），只按键等待。
+ * 这是独立队列的键，不是事件组位，不能传给 receiver_events_post。
+ */
+#define RECEIVER_WAIT_EVENT_BLE_DISCONNECTED ((uint16_t)1U)
+
+/* 普通任务/NimBLE 回调投递；同键覆盖旧值，valid_ms 为有效期（毫秒），
+ * UINT32_MAX 表示永不过期。内部使用互斥锁，不可在 ISR 调用。
+ */
+void receiver_events_uint8_push(uint16_t key, uint8_t value, uint32_t valid_ms);
+
+/* 按键独占取走结果；同键只能有一个等待方。value 不可为空，失败时不改值。
+ * timeout_ms：0 非阻塞，UINT32_MAX 永久等待，其余为毫秒；返回是否取到。
+ * 阻塞等待不可在 NimBLE 主机回调内执行，否则主机无法产生待等待的结果。
+ */
+bool receiver_events_uint8_pop(uint16_t key, uint8_t *value, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }
