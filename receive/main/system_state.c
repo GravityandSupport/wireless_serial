@@ -1,4 +1,5 @@
 #include "system_state.h"
+#include "receiver_def.h"
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -19,6 +20,11 @@ static system_state_t state = {
     .local_port = 0,
     .remote_ip = "",
     .remote_port = 0,
+    /* 与发送端默认 UART 参数一致；后续修改须持状态锁，再按需调用发送函数。 */
+    .baud_rate = 115200,
+    .data_bits = 8,
+    .stop_bits = BLE_CONFIG_STOP_BITS_1,
+    .parity = BLE_CONFIG_PARITY_NONE,
 };
 static SemaphoreHandle_t state_mutex;
 

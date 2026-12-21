@@ -21,6 +21,12 @@ struct os_mbuf;
 // length=0 允许 data=NULL；不拆分长写，使用底层发送接口的 100 ms 等待并返回其成败。
 bool receiver_config_write(uint8_t function, const uint8_t *data, uint8_t length);
 
+// 普通任务调用：持锁快照 system_state_t 的串口参数，解锁后同步发送 0x01 配置帧。
+// 波特率为 0、数据位不在 5..8、停止位不在 0..2 或校验位不在 0..4 时返回 false。
+// 停止位/校验位沿用 USB CDC 编码，枚举宏在 receiver_def.h，不使用 ESP-IDF UART 枚举值。
+// 其余返回底层 BLE 写入结果；ATT 确认不代表发送端已应用 UART 参数，不可在 BLE 回调或 ISR 中等待。
+bool receiver_send_uart_config(void);
+
 // 将一份 BLE 通知或指示复制为字节向量入队，不保留 mbuf 指针。
 // 成功仅表示已入队；空指针、空数据、超过通用配置帧上限、复制失败或队列满时返回 false。
 // 普通任务及 NimBLE 回调可调用，不等待队列腾出空间；接收线程由启动蓝牙接收事件启动。

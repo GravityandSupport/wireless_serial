@@ -90,7 +90,7 @@
 - 通用配置 UUID 尾号 `000006`，Read/Write/Indicate；接收端发现七个特征及 CCCD、
   写 `02 00` 订阅成功后才就绪。协议宏统一在 `receive/main/receiver_def.h`；接收端通用配置写入在 `data_relay.cpp` 内直接组帧，声明在 `data_relay.h`。不再提供主动配置读取接口，编解码辅助函数在对应源文件内定义。
 - 帧头 ASCII `BLE` + 功能码 1 字节 + 数据长度 1 字节 + 二进制数据。用户确认 IP、端口非 ASCII；
-  `02/04` 为 4 字节网络序 IPv4，`03/04` 为 4 字节大端端口整数，`01` 波特率暂不实现。
+  `02/04` 为 4 字节网络序 IPv4，`03/04` 为 4 字节大端端口整数；`01/07` 为接收端下发串口参数：4 字节大端波特率、数据位/停止位/校验位各 1 字节。`receiver_send_uart_config()` 在 data_relay.cpp 内持锁快照 system_state_t 后解锁发送，状态默认 115200/8N1；停止位采用 USB CDC 0=1位、1=1.5位、2=2位，校验位 0=无、1=奇、2=偶、3=Mark、4=Space，CDC 参数实际变化时保存状态并投递发送事件，事件线程发送；BLE 订阅成功时补发最新配置。发送端解析后零等待入4条配置队列，专用任务按TX→RX加锁、等待TX排空后用字段setter配置UART，失败回滚；Mark/Space返回不支持，ATT确认只表示入队，应用结果看日志。
 - 发送端 STA 有 IP 且随机四位 UDP 端口 bind 成功后，先 IP 后端口，indication 确认后推进；
   端点变化或重新订阅补发。接收端写 remote_ip/remote_port，以 bit 8 事件刷新 CDC→UDP 目标。
 - `transmit_uart.c/.h` 提供初始化/发送接口。app_main 先初始化 UDP 队列，再启动 UART。

@@ -2,6 +2,7 @@
 #include "nimble/nimble_port.h"
 #include "wifi_station.h"
 #include "udp_sender.h"
+#include "transmit_uart.h"
 #include "esp_log.h"
 #include <string.h>
 #include "../../receive/main/receiver_def.h"
@@ -142,8 +143,25 @@ int transmit_config_access(uint16_t conn, uint16_t attr,
         if (ble_hs_mbuf_to_flat(ctxt->om, frame, sizeof(frame), NULL) != 0)
             return BLE_ATT_ERR_UNLIKELY;
         if (!ble_config_frame_valid(frame, length)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-        /* 当前接收方向只提供通用帧存取，不执行尚未启用的波特率配置。
-         * 后续功能需在确认协议后增加，不能把任意写入当作 UART 控制命令。 */
+        if (frame[3] == BLE_CONFIG_FUNC_UART) {
+            if (frame[4] != BLE_CONFIG_UART_DATA_SIZE) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+            }
+            const uint8_t *data = frame + BLE_CONFIG_HEADER_SIZE;
+            // 协议为大端整数 + 三个 CDC 编码字节，不能直接复制到 IDF 的 UART 枚举。
+            const uint32_t baud_rate = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+                                       ((uint32_t)data[2] << 8) | data[3];
+            const esp_err_t err = transmit_uart_request_config(baud_rate, data[4], data[5], data[6]);
+            if (err != ESP_OK) {
+                ESP_LOGW("transmit_config", "UART configuration rejected: %s", esp_err_to_name(err));
+                if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_NOT_SUPPORTED) {
+                    return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+                }
+                return err == ESP_ERR_TIMEOUT || err == ESP_ERR_NO_MEM
+                           ? BLE_ATT_ERR_INSUFFICIENT_RES : BLE_ATT_ERR_UNLIKELY;
+            }
+        }
+        // 未定义功能保持原有帧存取行为；串口命令仅在校验并成功入队后保存，不在 BLE 回调等待硬件。
         memcpy(value, frame, length); value_length = length;
         return 0;
     }

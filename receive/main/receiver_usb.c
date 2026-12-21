@@ -359,8 +359,31 @@ static void on_line_state_changed(int itf, cdcacm_event_t *event)
 
 static void on_line_coding_changed(int itf, cdcacm_event_t *event)
 {
+    if (event == NULL || event->type != CDC_EVENT_LINE_CODING_CHANGED ||
+        event->line_coding_changed_data.p_line_coding == NULL) {
+        return;
+    }
     cdc_line_coding_t const *line_coding = event->line_coding_changed_data.p_line_coding;
-    ESP_LOGI("CDC", "Port %d baud rate: %" PRIu32, itf, line_coding->bit_rate);
+    // 协议沿用 CDC 编码，回调中仅保存同一份完整快照；无效参数不覆盖上一次配置。
+    if (line_coding->bit_rate == 0 || line_coding->data_bits < 5 || line_coding->data_bits > 8 ||
+        line_coding->stop_bits > BLE_CONFIG_STOP_BITS_2 || line_coding->parity > BLE_CONFIG_PARITY_SPACE) {
+        ESP_LOGW(TAG, "Unsupported CDC line coding; port=%d", itf);
+        return;
+    }
+    system_state_lock();
+    system_state_t *state = system_state_get();
+    const bool changed = state->baud_rate != line_coding->bit_rate ||
+                         state->data_bits != line_coding->data_bits ||
+                         state->stop_bits != line_coding->stop_bits || state->parity != line_coding->parity;
+    state->baud_rate = line_coding->bit_rate;
+    state->data_bits = line_coding->data_bits;
+    state->stop_bits = line_coding->stop_bits;
+    state->parity = line_coding->parity;
+    system_state_unlock();
+    // 同步 BLE 写入可能等待回调，交给事件线程调用 receiver_send_uart_config，避免阻塞 USB 服务。
+    if (changed && !data_relay_event_push(RECEIVER_EVENT_SEND_UART_CONFIG)) {
+        ESP_LOGW(TAG, "CDC UART configuration event queue full");
+    }
 }
 
 esp_err_t receiver_usb_init(void)

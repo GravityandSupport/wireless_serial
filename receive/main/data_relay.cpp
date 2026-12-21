@@ -102,6 +102,31 @@ extern "C" bool receiver_config_write(uint8_t function, const uint8_t *data, uin
     return receiver_ble_send_data(handle, frame, frame_length);
 }
 
+extern "C" bool receiver_send_uart_config(void)
+{
+    uint8_t payload[BLE_CONFIG_UART_DATA_SIZE];
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    const uint32_t baud_rate = state->baud_rate;
+    payload[4] = state->data_bits;
+    payload[5] = state->stop_bits;
+    payload[6] = state->parity;
+    system_state_unlock();
+
+    // 协议沿用 USB CDC 取值；只校验协议范围，不擅自限制发送端尚未定义的硬件支持组合。
+    if (baud_rate == 0 || payload[4] < 5 || payload[4] > 8 ||
+        payload[5] > BLE_CONFIG_STOP_BITS_2 || payload[6] > BLE_CONFIG_PARITY_SPACE) {
+        return false;
+    }
+    // 显式组装二进制字段，不发送结构体内存，避免填充、主机字节序及并发更新导致混帧。
+    payload[0] = static_cast<uint8_t>(baud_rate >> 24);
+    payload[1] = static_cast<uint8_t>(baud_rate >> 16);
+    payload[2] = static_cast<uint8_t>(baud_rate >> 8);
+    payload[3] = static_cast<uint8_t>(baud_rate);
+    // BLE 写入可能等待回调，必须在状态锁外复用通用配置发送接口。
+    return receiver_config_write(BLE_CONFIG_FUNC_UART, payload, sizeof(payload));
+}
+
 extern "C" bool data_relay_ble_push(const struct os_mbuf *om)
 {
     if (om == nullptr) {
@@ -520,6 +545,10 @@ static void handle_write_cccd(void)
         if (!data_relay_event_push(RECEIVER_EVENT_START_BLE_RECEIVE)) {
             ESP_LOGW("data_relay", "Failed to enqueue BLE receive start event");
         }
+        // USB 参数可能早于 BLE 连接到达；每次订阅就绪后重发最新快照，断连不清除串口参数。
+        if (!data_relay_event_push(RECEIVER_EVENT_SEND_UART_CONFIG)) {
+            ESP_LOGW("data_relay", "Failed to enqueue UART configuration event");
+        }
         if (!data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
             ESP_LOGW("data_relay", "Failed to enqueue AP start event");
         }
@@ -621,6 +650,11 @@ static void event_task(void)
 
         // 固定事件直接分发到本文件处理函数，不再维护动态注册表。
         switch (event) {
+        case RECEIVER_EVENT_SEND_UART_CONFIG:
+            if (!receiver_send_uart_config()) {
+                ESP_LOGW("data_relay", "UART configuration BLE write failed");
+            }
+            break;
         case RECEIVER_EVENT_START_BLE_RECEIVE:
             handle_start_ble_receive();
             break;

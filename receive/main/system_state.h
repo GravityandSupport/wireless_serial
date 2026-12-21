@@ -71,6 +71,12 @@ typedef struct {
 
     bool dtr_state; /* USB CDC DTR 信号状态，true 表示主机已打开端口。 */
     bool rts_state; /* USB CDC RTS 信号状态，true 表示主机已准备接收数据。 */
+    /* 接收端待下发的串口参数；读写持系统状态锁，发送时一次快照全部字段。 */
+    uint32_t baud_rate; /* 波特率整数，BLE 发送为 4 字节大端；0 无效，默认 115200。 */
+    uint8_t data_bits; /* 数据位数量：5、6、7、8，直接发送数值。 */
+    uint8_t stop_bits; /* USB CDC 编码：0=1 位、1=1.5 位、2=2 位；默认 0，宏在 receiver_def.h。 */
+    uint8_t parity; /* USB CDC 编码：0=无、1=奇、2=偶、3=Mark、4=Space；默认 0。 */
+
     bool ota_in_progress; /* OTA 准备/接收/写入/校验期间为 true；读写必须持系统状态锁。 */
 
 } system_state_t;

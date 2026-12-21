@@ -18,6 +18,10 @@ notify=connect[connect.index('    if (event->type == BLE_GAP_EVENT_NOTIFY_RX)'):
 assert 'receiver_config_receive' not in notify
 assert 'data_relay_event_push(RECEIVER_EVENT_START_BLE_RECEIVE)' not in connect
 cccd=relay[relay.index('static void handle_write_cccd(void)'):relay.index('static void handle_start_ap(void)')]
+usb=(b/'receiver_usb.c').read_text()
+cdc_callback=usb[usb.index('static void on_line_coding_changed'):usb.index('esp_err_t receiver_usb_init(')]
+assert 'case RECEIVER_EVENT_SEND_UART_CONFIG:' in relay
+assert 'if (!receiver_send_uart_config())' in relay
 assert 'case RECEIVER_EVENT_START_BLE_RECEIVE:\n            handle_start_ble_receive();' in relay
 headers={
 'esp_err.h':'#pragma once\ntypedef int esp_err_t;\n',
@@ -104,6 +108,11 @@ extern "C" int ble_hs_mbuf_to_flat(const os_mbuf *om,void *data,uint16_t length,
 '''+transmit_helpers+queue+r'''
 SafeThread ble_receive_thread;
 '''+worker+cccd+r'''
+static const char *TAG="test_usb";
+static constexpr int CDC_EVENT_LINE_CODING_CHANGED=3;
+struct cdc_line_coding_t {uint32_t bit_rate;uint8_t stop_bits,parity,data_bits;};
+struct cdcacm_event_t {int type;struct {const cdc_line_coding_t *p_line_coding;} line_coding_changed_data;};
+'''+cdc_callback+r'''
 #define BLE_GAP_EVENT_NOTIFY_RX 1
 struct ble_gap_event { int type; struct {uint16_t conn_handle;os_mbuf *om;} notify_rx; };
 static int notify_callback(ble_gap_event *event){
@@ -139,6 +148,50 @@ int main(){
  assert(memcmp(written_frame.data()+BLE_CONFIG_HEADER_SIZE,max_payload.data(),max_payload.size())==0);
  assert(ble_config_frame_valid(written_frame.data(),written_frame.size()));
  write_ok=false;assert(!receiver_config_write(0x7f,nullptr,0));write_ok=true;
+ // 串口参数取自同一份状态快照，长度为 7；未配置时不提交 BLE 写入。
+ const unsigned uart_calls_before=write_calls;
+ assert(!receiver_send_uart_config() && write_calls==uart_calls_before);
+ state.baud_rate=115200;state.data_bits=8;state.stop_bits=0;state.parity=0;
+ assert(receiver_send_uart_config());
+ assert(written_handle==41 && written_frame==std::vector<uint8_t>({'B','L','E',1,7,0,1,0xc2,0,8,0,0}));
+ assert(ble_config_frame_valid(written_frame.data(),written_frame.size()));
+ // 后三项必须按状态取值，不能固定为 8N1；高位波特率用于检查完整 32 位打包。
+ state.baud_rate=0x12345678;state.data_bits=7;state.stop_bits=2;state.parity=1;
+ assert(receiver_send_uart_config());
+ assert(written_frame==std::vector<uint8_t>({'B','L','E',1,7,0x12,0x34,0x56,0x78,7,2,1}));
+ state.data_bits=4;assert(!receiver_send_uart_config());
+ state.data_bits=9;assert(!receiver_send_uart_config());
+ state.data_bits=8;state.stop_bits=3;assert(!receiver_send_uart_config());
+ state.stop_bits=0;state.parity=5;assert(!receiver_send_uart_config());
+ // USB CDC 的停止位和校验位编码逐项保持，覆盖全部协议组合而不替发送端假定硬件支持范围。
+ for(uint8_t bits=5;bits<=8;++bits){
+  for(uint8_t stop=BLE_CONFIG_STOP_BITS_1;stop<=BLE_CONFIG_STOP_BITS_2;++stop){
+   for(uint8_t parity=BLE_CONFIG_PARITY_NONE;parity<=BLE_CONFIG_PARITY_SPACE;++parity){
+    state.data_bits=bits;state.stop_bits=stop;state.parity=parity;
+    assert(receiver_send_uart_config());
+    assert(written_frame.size()==12 && written_frame[9]==bits && written_frame[10]==stop && written_frame[11]==parity);
+   }
+  }
+ }
+ state.data_bits=8;write_ok=false;assert(!receiver_send_uart_config());write_ok=true;
+ // 实际 USB 回调只更新完整状态并投递事件，不能同步等待 BLE；重复通知不重复投递。
+ cdc_line_coding_t coding{57600,1,2,7};
+ cdcacm_event_t coding_event{CDC_EVENT_LINE_CODING_CHANGED,{&coding}};
+ const unsigned before_cdc=write_calls;
+ on_line_coding_changed(0,&coding_event);
+ assert(state.baud_rate==57600 && state.data_bits==7 && state.stop_bits==1 && state.parity==2);
+ assert(write_calls==before_cdc && posted_events==std::vector<uint8_t>({RECEIVER_EVENT_SEND_UART_CONFIG}));
+ on_line_coding_changed(0,&coding_event);assert(posted_events.size()==1);
+ // 与事件线程相同，回调返回后调用真实发送函数，核对采集到的四个参数。
+ assert(receiver_send_uart_config());
+ assert(written_frame==std::vector<uint8_t>({'B','L','E',1,7,0,0,0xe1,0,7,1,2}));
+ on_line_coding_changed(0,nullptr);
+ coding.data_bits=16;on_line_coding_changed(0,&coding_event);
+ coding.data_bits=7;coding.bit_rate=0;on_line_coding_changed(0,&coding_event);
+ coding.bit_rate=9600;coding.stop_bits=3;on_line_coding_changed(0,&coding_event);
+ coding.stop_bits=1;coding.parity=5;on_line_coding_changed(0,&coding_event);
+ assert(state.baud_rate==57600 && state.data_bits==7 && state.stop_bits==1 && state.parity==2);
+ assert(posted_events.size()==1);posted_events.clear();
  // 对照发送端实际大端编码和接收端实际解码，包含高位以排除 16 位截断。
  const uint32_t numbers[]={0,999,1000,9999,10000,65535,0x12345678,UINT32_MAX};
  uint8_t encoded[4];
@@ -204,7 +257,7 @@ int main(){
  assert(!strcmp(state.remote_ip,"192.168.4.3") && udp_events==2+invalid_frames.size());
  state.ble_config_cccd_handle=12;
  write_ok=false;handle_write_cccd();assert(posted_events.empty() && terminated==1 && last_status==RECEIVER_HID_CONNECT_FAILED);
- write_ok=true;handle_write_cccd();assert(posted_events==std::vector<uint8_t>({RECEIVER_EVENT_START_BLE_RECEIVE,RECEIVER_EVENT_WIFI_AP}) && last_status==RECEIVER_HID_CONNECT_SUCCESS);
+ write_ok=true;handle_write_cccd();assert(posted_events==std::vector<uint8_t>({RECEIVER_EVENT_START_BLE_RECEIVE,RECEIVER_EVENT_SEND_UART_CONFIG,RECEIVER_EVENT_WIFI_AP}) && last_status==RECEIVER_HID_CONNECT_SUCCESS);
  posted_events.clear();state.ble_config_cccd_handle=0;handle_write_cccd();assert(posted_events.empty());
  puts("PASS: configuration framing/validation, endian conversion, byte-vector copying, FIFO/full queue, limits/errors, async parsing, restart, CCCD startup success/failure");
 }
