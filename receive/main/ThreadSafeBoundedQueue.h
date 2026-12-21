@@ -1,123 +1,169 @@
+
 #pragma once
 
 #include <queue>
 #include <mutex>
 #include <condition_variable>
-#include <sys/time.h>
 #include <cstdint>
 #include <atomic>
+#include <chrono>
+#include <limits>
+#include <utility>
 
 template<typename T>
 class ThreadSafeBoundedQueue {
 public:
     enum class FullPolicy {
-        Drop,       // 队列满时直接丢弃新数据（不阻塞生产者）
-        Overwrite   // 队列满时丢弃最旧的数据，放入最新数据
+        Drop,
+        Overwrite
     };
 
     explicit ThreadSafeBoundedQueue(size_t max_size, FullPolicy policy = FullPolicy::Overwrite)
-        : max_size_(max_size), policy_(policy) {
-        if (max_size_ == 0)
-            max_size_ = 1;  // 至少能存一个
-    }
+        : max_size_(max_size ? max_size : 1), policy_(policy) {}
+
     virtual ~ThreadSafeBoundedQueue() = default;
 
-    // 禁止拷贝，允许移动
     ThreadSafeBoundedQueue(const ThreadSafeBoundedQueue&) = delete;
     ThreadSafeBoundedQueue& operator=(const ThreadSafeBoundedQueue&) = delete;
-    ThreadSafeBoundedQueue(ThreadSafeBoundedQueue&&) = default;
-    ThreadSafeBoundedQueue& operator=(ThreadSafeBoundedQueue&&) = default;
+    ThreadSafeBoundedQueue(ThreadSafeBoundedQueue&&) = delete;
+    ThreadSafeBoundedQueue& operator=(ThreadSafeBoundedQueue&&) = delete;
 
-    // ==================== 生产者接口 ====================
+    // timeout_ms：0 不等待，UINT64_MAX 无限等待，其余为最大等待毫秒数
+    bool push(const T& value, uint64_t timeout_ms = 0) {
+        std::unique_lock<std::mutex> lk(mtx_);
 
-    // 普通 push（根据策略决定是否真的放入）
-    bool push(const T& value) {
-        std::lock_guard<std::mutex> lk(mtx_);
         if (closed_) return false;
 
-        if (queue_.size() >= max_size_) {
-            if (policy_ == FullPolicy::Drop) {
-                dropped_++;                 // 可统计丢弃数量
-                return false;
-            } else { // Overwrite
-                queue_.pop();                   // 丢弃最旧
-                dropped_++;                     // 也可以单独统计 overwrite 次数
-            }
-        }
-        queue_.push(value);
-        cond_.notify_one();
-        return true;
-    }
+        if (timeout_ms > 0 && queue_.size() >= max_size_) { //如果配置了超时并且队列已满
+            bool ready;
 
-    bool push(T&& value) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (closed_) return false;
-
-        if (queue_.size() >= max_size_) {
-            if (policy_ == FullPolicy::Drop) {
-                dropped_++;
-                return false;
+            if (timeout_ms == std::numeric_limits<uint64_t>::max()) { //无限等待
+                not_full_cond_.wait(lk, [this] {
+                    return queue_.size() < max_size_ || closed_;
+                });
+                ready = true;
             } else {
-                queue_.pop();
-                dropped_++;
+                ready = not_full_cond_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
+                    return queue_.size() < max_size_ || closed_;
+                });
             }
+
+            if (!ready || closed_) return false;
         }
-        queue_.push(std::move(value));
-        cond_.notify_one();
+
+        if (closed_) return false;
+
+        if (queue_.size() >= max_size_) {
+            if (policy_ == FullPolicy::Drop) {
+                ++dropped_;
+                return false;
+            }
+
+            queue_.pop();
+            ++dropped_;
+        }
+
+        queue_.push(value);
+        lk.unlock();
+        not_empty_cond_.notify_one();
         return true;
     }
 
-    // ==================== 消费者接口 ====================
+    bool push(T&& value, uint64_t timeout_ms = 0) {
+        std::unique_lock<std::mutex> lk(mtx_);
 
-    // 阻塞 pop，直到有数据或队列关闭
+        if (closed_) return false;
+
+        if (timeout_ms > 0 && queue_.size() >= max_size_) {
+            bool ready;
+
+            if (timeout_ms == std::numeric_limits<uint64_t>::max()) {
+                not_full_cond_.wait(lk, [this] {
+                    return queue_.size() < max_size_ || closed_;
+                });
+                ready = true;
+            } else {
+                ready = not_full_cond_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
+                    return queue_.size() < max_size_ || closed_;
+                });
+            }
+
+            if (!ready || closed_) return false;
+        }
+
+        if (closed_) return false;
+
+        if (queue_.size() >= max_size_) {
+            if (policy_ == FullPolicy::Drop) {
+                ++dropped_;
+                return false;
+            }
+
+            queue_.pop();
+            ++dropped_;
+        }
+
+        queue_.push(std::move(value));
+        lk.unlock();
+        not_empty_cond_.notify_one();
+        return true;
+    }
+
     bool pop(T& value) {
         std::unique_lock<std::mutex> lk(mtx_);
-        cond_.wait(lk, [this] { return !queue_.empty() || closed_; });
 
-        if (queue_.empty()) return false;  // closed && empty
-
-        value = std::move(queue_.front());
-        queue_.pop();
-        return true;
-    }
-
-    // 非阻塞尝试获取
-    bool try_pop(T& value) {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (queue_.empty()) return false;
-        value = std::move(queue_.front());
-        queue_.pop();
-        return true;
-    }
-
-    // 超时 pop（毫秒）
-    bool timed_pop(T& value, uint64_t timeout_ms) {
-        std::unique_lock<std::mutex> lk(mtx_);
-
-        // 使用 wait_for 代替 wait_until，直接传入毫秒数
-        // std::chrono::milliseconds 会自动处理时间转换
-        bool ok = cond_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
+        not_empty_cond_.wait(lk, [this] {
             return !queue_.empty() || closed_;
         });
 
-        // 如果超时或队列在关闭时仍为空，返回 false
-        if (!ok || queue_.empty()) {
-            return false;
-        }
+        if (queue_.empty()) return false;
 
         value = std::move(queue_.front());
         queue_.pop();
+
+        lk.unlock();
+        not_full_cond_.notify_one();
         return true;
     }
 
-    // ==================== 控制接口 ====================
+    bool try_pop(T& value) {
+        std::unique_lock<std::mutex> lk(mtx_);
+
+        if (queue_.empty()) return false;
+
+        value = std::move(queue_.front());
+        queue_.pop();
+
+        lk.unlock();
+        not_full_cond_.notify_one();
+        return true;
+    }
+
+    bool timed_pop(T& value, uint64_t timeout_ms) {
+        std::unique_lock<std::mutex> lk(mtx_);
+
+        bool ready = not_empty_cond_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
+            return !queue_.empty() || closed_;
+        });
+
+        if (!ready || queue_.empty()) return false;
+
+        value = std::move(queue_.front());
+        queue_.pop();
+
+        lk.unlock();
+        not_full_cond_.notify_one();
+        return true;
+    }
 
     void close() {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             closed_ = true;
         }
-        cond_.notify_all();
+
+        not_empty_cond_.notify_all();
+        not_full_cond_.notify_all();
     }
 
     bool is_closed() const {
@@ -142,13 +188,15 @@ public:
     void reset_dropped() { dropped_ = 0; }
 
 protected:
-    std::queue<T>           queue_;
-    mutable std::mutex      mtx_;
-    std::condition_variable cond_;
+    std::queue<T> queue_;
 
-    size_t            max_size_;
-    FullPolicy        policy_;
+    mutable std::mutex mtx_;
+    std::condition_variable not_empty_cond_;
+    std::condition_variable not_full_cond_;
 
-    bool                    closed_ {false};
-    std::atomic<uint64_t>   dropped_ {0};   // 被丢弃的数量
+    size_t max_size_;
+    FullPolicy policy_;
+
+    bool closed_{false};
+    std::atomic<uint64_t> dropped_{0};
 };
