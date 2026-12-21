@@ -1,0 +1,151 @@
+"""主机侧 BLE 接收回归：运行 python3 tests/run_receiver_ble_queue_test.py。
+
+提取生产代码中的入队、消费及重启逻辑，编译真实 receiver_config.c，
+使用真实队列和 SafeThread，受控桩模拟 NimBLE mbuf 及系统状态。
+不替代 ESP-IDF 完整编译或硬件上的 BLE 并发、重连和压力测试。
+"""
+from pathlib import Path
+import subprocess, tempfile
+root=Path(__file__).resolve().parents[1]
+b=root/'receive/main'
+relay=(b/'data_relay.cpp').read_text()
+queue=relay[relay.index('constexpr size_t BLE_DATA_QUEUE_CAPACITY'):relay.index('// 事件按编号逐条保存')]
+worker=relay[relay.index('extern "C" bool data_relay_ble_push'):relay.index('extern "C" bool data_relay_hid_push')]
+connect=(b/'receiver_connect.c').read_text()
+notify=connect[connect.index('    if (event->type == BLE_GAP_EVENT_NOTIFY_RX)'):connect.index('    if (event->type == BLE_GAP_EVENT_CONNECT)')]
+assert 'receiver_config_receive' not in notify
+assert 'data_relay_event_push(RECEIVER_EVENT_START_BLE_RECEIVE)' not in connect
+cccd=relay[relay.index('static void handle_write_cccd(void)'):relay.index('static void handle_start_ap(void)')]
+assert 'case RECEIVER_EVENT_START_BLE_RECEIVE:\n            handle_start_ble_receive();' in relay
+headers={
+'esp_err.h':'#pragma once\ntypedef int esp_err_t;\n',
+'esp_log.h':'#pragma once\n#define ESP_LOGI(...) ((void)0)\n#define ESP_LOGW(...) ((void)0)\n#define ESP_LOGE(...) ((void)0)\n#define ESP_LOG_BUFFER_HEX_LEVEL(...) ((void)0)\n',
+'nimble/ble.h':'#pragma once\n#include <stdint.h>\ntypedef struct { uint8_t type; uint8_t val[6]; } ble_addr_t;\n',
+'host/ble_hs.h':r'''#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#define BLE_HS_CONN_HANDLE_NONE UINT16_MAX
+#define BLE_HS_ENOTCONN 7
+struct os_mbuf { uint8_t *data; uint16_t len, total; struct os_mbuf *next; };
+#define OS_MBUF_PKTLEN(om) ((om)->total)
+#ifdef __cplusplus
+extern "C" {
+#endif
+int ble_hs_mbuf_to_flat(const struct os_mbuf *,void *,uint16_t,uint16_t *);
+#ifdef __cplusplus
+}
+#endif
+''',
+'host/ble_gatt.h':r'''#pragma once
+#include "ble_hs.h"
+struct ble_gatt_error { int status; };
+struct ble_gatt_attr { struct os_mbuf *om; };
+#ifdef __cplusplus
+extern "C" {
+#endif
+int ble_gattc_read(uint16_t,uint16_t,int (*)(uint16_t,const struct ble_gatt_error *,struct ble_gatt_attr *,void *),void *);
+#ifdef __cplusplus
+}
+#endif
+''',
+'lwip/inet.h':'#include <arpa/inet.h>\n',
+'lwip/sockets.h':'#include <sys/socket.h>\n',
+}
+harness=r'''
+#include <vector>
+#include <mutex>
+#include <atomic>
+#include <cassert>
+#include <cstring>
+#include <cstdio>
+#include "ThreadSafeBoundedQueue.h"
+#include "safe_thread.h"
+#include "receiver_config.h"
+#include "data_relay.h"
+#include "receiver_def.h"
+#include "system_state.h"
+#include "esp_log.h"
+static system_state_t state;
+static std::mutex state_mutex;
+static std::atomic<unsigned> udp_events{0};
+static bool flatten_fail=false;
+static bool write_ok=true;
+static std::vector<uint8_t> posted_events;
+static uint8_t last_status;
+static unsigned terminated=0;
+extern "C" void system_state_lock(){state_mutex.lock();}
+extern "C" void system_state_unlock(){state_mutex.unlock();}
+extern "C" system_state_t *system_state_get(){return &state;}
+extern "C" bool data_relay_event_push(uint8_t event){if(event==RECEIVER_EVENT_START_UDP){++udp_events;}else{posted_events.push_back(event);}return true;}
+#define RECEIVER_HID_CONNECT_SUCCESS 0
+#define RECEIVER_HID_CONNECT_FAILED 1
+#define BLE_ERR_REM_USER_CONN_TERM 19
+static void send_connection_status(uint8_t status){last_status=status;}
+static int ble_gap_terminate(uint16_t,uint8_t){++terminated;return 0;}
+extern "C" bool receiver_ble_send_data(uint16_t,const void *,uint16_t){return write_ok;}
+extern "C" int ble_gattc_read(uint16_t,uint16_t,int (*)(uint16_t,const ble_gatt_error *,ble_gatt_attr *,void *),void *){return 0;}
+extern "C" int ble_hs_mbuf_to_flat(const os_mbuf *om,void *data,uint16_t length,uint16_t *){
+ if(flatten_fail)return -1;
+ size_t offset=0;
+ for(;om;om=om->next){if(offset+om->len>length)return -1;memcpy((uint8_t *)data+offset,om->data,om->len);offset+=om->len;}
+ return offset==length?0:-1;
+}
+'''+queue+r'''
+SafeThread ble_receive_thread;
+'''+worker+cccd+r'''
+#define BLE_GAP_EVENT_NOTIFY_RX 1
+struct ble_gap_event { int type; struct {uint16_t conn_handle;os_mbuf *om;} notify_rx; };
+static int notify_callback(ble_gap_event *event){
+'''+notify+r'''
+return 0;
+}
+static bool wait_port(uint16_t port){
+ for(int i=0;i<1000;++i){
+  {std::lock_guard<std::mutex> lock(state_mutex);if(state.remote_port==port)return true;}
+  SafeThread::msDelay(1);
+ }
+ return false;
+}
+int main(){
+ state.ble_conn_handle=7;
+ uint8_t ip_frame[]={'B','L','E',2,4,192,168,4,2};
+ os_mbuf tail={ip_frame+4,5,5,nullptr};os_mbuf head={ip_frame,4,9,&tail};
+ ble_gap_event event={BLE_GAP_EVENT_NOTIFY_RX,{7,&head}};
+ assert(notify_callback(&event)==0);
+ memset(ip_frame,0,sizeof(ip_frame));
+ std::vector<uint8_t> item;
+ assert(ble_data_queue.try_pop(item));assert(item.size()==9 && item[5]==192 && item[8]==2);
+ assert(!data_relay_ble_push(nullptr));
+ os_mbuf empty={nullptr,0,0,nullptr};assert(!data_relay_ble_push(&empty));
+ uint8_t large[BLE_CONFIG_FRAME_MAX+1]={};os_mbuf over={large,sizeof(large),sizeof(large),nullptr};assert(!data_relay_ble_push(&over));
+ over.len=over.total=BLE_CONFIG_FRAME_MAX;assert(data_relay_ble_push(&over));assert(ble_data_queue.try_pop(item) && item.size()==BLE_CONFIG_FRAME_MAX);
+ uint8_t value=0;os_mbuf one={&value,1,1,nullptr};
+ flatten_fail=true;assert(!data_relay_ble_push(&one));assert(ble_data_queue.empty());flatten_fail=false;
+ for(unsigned i=0;i<BLE_DATA_QUEUE_CAPACITY;++i){value=i;assert(data_relay_ble_push(&one));}
+ assert(!data_relay_ble_push(&one));
+ for(unsigned i=0;i<BLE_DATA_QUEUE_CAPACITY;++i){assert(ble_data_queue.try_pop(item));assert(item[0]==i);}
+ uint8_t ip[]={'B','L','E',2,4,192,168,4,2};os_mbuf ip_om={ip,9,9,nullptr};
+ uint8_t port[]={'B','L','E',3,4,0,0,0x10,0xE1};os_mbuf port_om={port,9,9,nullptr};
+ assert(data_relay_ble_push(&ip_om));assert(data_relay_ble_push(&port_om));
+ assert(state.remote_port==0 && udp_events==0);
+ handle_start_ble_receive();assert(wait_port(4321));ble_receive_thread.stop(true);
+ assert(!strcmp(state.remote_ip,"192.168.4.2") && udp_events==1);
+ port[7]=0x15;port[8]=0xB3;assert(data_relay_ble_push(&port_om));
+ handle_start_ble_receive();assert(wait_port(5555));
+ handle_start_ble_receive();ble_receive_thread.stop(true);assert(udp_events==2);
+ receiver_config_receive(nullptr,9);receiver_config_receive(port,4);
+ state.ble_config_cccd_handle=12;
+ write_ok=false;handle_write_cccd();assert(posted_events.empty() && terminated==1 && last_status==RECEIVER_HID_CONNECT_FAILED);
+ write_ok=true;handle_write_cccd();assert(posted_events==std::vector<uint8_t>({RECEIVER_EVENT_START_BLE_RECEIVE,RECEIVER_EVENT_WIFI_AP}) && last_status==RECEIVER_HID_CONNECT_SUCCESS);
+ posted_events.clear();state.ble_config_cccd_handle=0;handle_write_cccd();assert(posted_events.empty());
+ puts("PASS: byte-vector copying, FIFO/full queue, limits/errors, callback enqueue, async parsing, restart, CCCD startup success/failure");
+}
+'''
+with tempfile.TemporaryDirectory(prefix='receiver-ble-test-') as temp:
+ t=Path(temp)
+ for name,body in headers.items():
+  p=t/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(body)
+ (t/'test.cpp').write_text(harness)
+ subprocess.run(['gcc','-std=c11','-I'+str(t),'-I'+str(b),'-c',str(b/'receiver_config.c'),'-o',str(t/'config.o')],check=True)
+ subprocess.run(['g++','-std=c++17','-pthread','-DLOG_LEVEL=0','-I'+str(t),'-I'+str(b),str(t/'test.cpp'),str(b/'safe_thread.cpp'),str(t/'config.o'),'-o',str(t/'test')],check=True)
+ subprocess.run([str(t/'test')],check=True,timeout=10)

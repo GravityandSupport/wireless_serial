@@ -6,18 +6,14 @@
 #include "lwip/sockets.h"
 #include "esp_log.h"
 
-void receiver_config_receive(uint16_t connection, struct os_mbuf *om)
+void receiver_config_receive(const uint8_t *frame, size_t length)
 {
-    uint8_t frame[BLE_CONFIG_FRAME_MAX];
-    uint16_t length = OS_MBUF_PKTLEN(om);
-    ESP_LOGI("receiver_config", "Configuration RX; connection=%u length=%u",
-             (unsigned)connection, (unsigned)length);
-    if (length > sizeof(frame) || length < BLE_CONFIG_HEADER_SIZE ||
-        ble_hs_mbuf_to_flat(om, frame, sizeof(frame), NULL) != 0) {
+    ESP_LOGI("receiver_config", "Configuration RX; length=%u", (unsigned)length);
+    if (frame == NULL || length > BLE_CONFIG_FRAME_MAX || length < BLE_CONFIG_HEADER_SIZE) {
         ESP_LOGW("receiver_config", "Invalid general configuration frame");
         return;
     }
-    /* 仅打印已成功复制的实际字节；在协议校验前输出，便于定位帧头及长度错误。 */
+    /* 仅打印队列保存的实际字节；在协议校验前输出，便于定位帧头及长度错误。 */
     ESP_LOG_BUFFER_HEX_LEVEL("receiver_config", frame, length, ESP_LOG_INFO);
     if (!ble_config_frame_valid(frame, length)) {
         ESP_LOGW("receiver_config", "Invalid general configuration frame");
@@ -69,8 +65,14 @@ void receiver_config_receive(uint16_t connection, struct os_mbuf *om)
 static int config_read_complete(uint16_t connection, const struct ble_gatt_error *error,
                                  struct ble_gatt_attr *attr, void *arg)
 {
-    if (error->status == 0 && attr && attr->om) receiver_config_receive(connection, attr->om);
-    else ESP_LOGW("receiver_config", "Configuration read status=%d", error->status);
+    if (error->status == 0 && attr && attr->om) {
+        /* 读取响应与通知共用接收队列，协议解析统一交给 BLE 接收线程。 */
+        if (!data_relay_ble_push(attr->om)) {
+            ESP_LOGW("receiver_config", "Configuration read enqueue failed");
+        }
+    } else {
+        ESP_LOGW("receiver_config", "Configuration read status=%d", error->status);
+    }
     return 0;
 }
 

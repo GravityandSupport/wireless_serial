@@ -23,6 +23,7 @@
 #include "system_state.h"
 #include "receiver_connect.h"
 #include "receiver_send.h"
+#include "receiver_config.h"
 #include "wifi_ap.h"
 #include "esp_wifi.h"
 
@@ -49,6 +50,12 @@ ThreadSafeBoundedQueue<std::vector<uint8_t>> hid_data_queue(
     HID_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
 
+// BLE 队列按值保存完整 ATT 数据，不附加连接句柄，回调返回后不依赖协议栈的 mbuf。
+constexpr size_t BLE_DATA_QUEUE_CAPACITY = 10;
+ThreadSafeBoundedQueue<std::vector<uint8_t>> ble_data_queue(
+    BLE_DATA_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
+
 // 事件按编号逐条保存；队列满时丢新事件，不覆盖尚未处理的事件。
 constexpr size_t EVENT_QUEUE_CAPACITY = 10;
 ThreadSafeBoundedQueue<uint8_t> event_queue(
@@ -59,7 +66,48 @@ SafeThread cdc_receive_thread;
 SafeThread udp_receive_thread;
 SafeThread cdc_send_thread;
 SafeThread hid_receive_thread;
+SafeThread ble_receive_thread;
 SafeThread event_thread;
+
+// =====================================================================================
+
+extern "C" bool data_relay_ble_push(const struct os_mbuf *om)
+{
+    if (om == nullptr) {
+        return false;
+    }
+    const uint16_t length = OS_MBUF_PKTLEN(om);
+    if (length == 0 || length > BLE_CONFIG_FRAME_MAX) {
+        return false;
+    }
+
+    // mbuf 可能由多段组成，必须完整复制后再入队，不能仅使用首段的数据指针。
+    std::vector<uint8_t> received(length);
+    if (ble_hs_mbuf_to_flat(om, received.data(), length, nullptr) != 0) {
+        return false;
+    }
+    return ble_data_queue.push(std::move(received));
+}
+
+static void ble_receive_task(void)
+{
+    std::vector<uint8_t> received;
+    while (ble_receive_thread.isRunning()) {
+        // 有限等待使 stop(true) 能在空队列时及时等待线程退出，重启不关闭或清空队列。
+        if (!ble_data_queue.timed_pop(received, 20)) {
+            continue;
+        }
+        receiver_config_receive(received.data(), received.size());
+    }
+}
+
+static void handle_start_ble_receive(void)
+{
+    // 仅由事件线程串行重启，等待旧线程完全退出后才能替换回调并启动。
+    ble_receive_thread.stop(true);
+    ble_receive_thread.set_callback(ble_receive_task);
+    ble_receive_thread.start("ble_receive");
+}
 
 // =====================================================================================
 
@@ -390,6 +438,10 @@ static void handle_write_cccd(void)
     const bool sent = receiver_ble_send_data(cccd, enable, sizeof(enable));
 
     if (sent) {
+        // 订阅写入确认成功后，再由事件线程启动 BLE 接收处理。
+        if (!data_relay_event_push(RECEIVER_EVENT_START_BLE_RECEIVE)) {
+            ESP_LOGW("data_relay", "Failed to enqueue BLE receive start event");
+        }
         if (!data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
             ESP_LOGW("data_relay", "Failed to enqueue AP start event");
         }
@@ -496,6 +548,9 @@ static void event_task(void)
 
         // 固定事件直接分发到本文件处理函数，不再维护动态注册表。
         switch (event) {
+        case RECEIVER_EVENT_START_BLE_RECEIVE:
+            handle_start_ble_receive();
+            break;
         case RECEIVER_EVENT_SCAN_BLE:
             handle_scan_ble();
             break;

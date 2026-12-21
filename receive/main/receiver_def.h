@@ -9,6 +9,7 @@
 #define RECEIVER_EVENT_START_UDP 6U // 本机事件：快照系统状态中的本地端口和远端地址，在中继事件线程初始化 UDP。
 #define RECEIVER_EVENT_CONNECT_BLE 7U // 本机事件：连接 await_ble_mac 保存的地址，失败时通过 HID 上报连接结果。
 #define RECEIVER_EVENT_SCAN_BLE 8U // 本机事件：启动一次 2500 ms BLE 扫描，通过 HID 上报启动状态。
+#define RECEIVER_EVENT_START_BLE_RECEIVE 9U // 本机事件：等待旧 BLE 接收线程停止后重新启动，保留已入队的数据。
 
 // HID 功能码按主功能码及其子功能码连续分组；同值子功能码通过通讯方向区分。
 #define RECEIVER_HID_FUNC_BLE 0x2001 // PC↔设备：BLE 扫描、指定地址连接及结果；数据格式由子功能码定义。

@@ -194,7 +194,10 @@ static int service_found(uint16_t handle, const struct ble_gatt_error *error,
 static int connection_gap_event(struct ble_gap_event *event, void *arg)
 {
     if (event->type == BLE_GAP_EVENT_NOTIFY_RX) { //收到对端 GATT Server（Peripheral） 发来的 Notification（通知）或 Indication（指示） 时触发
-        receiver_config_receive(event->notify_rx.conn_handle, event->notify_rx.om); // 后续要优化
+        /* 在回调返回前复制完整 mbuf；队列满或复制失败时丢弃本条，不阻塞主机任务。 */
+        if (!data_relay_ble_push(event->notify_rx.om)) {
+            ESP_LOGW(TAG, "BLE receive enqueue failed; connection=%u", (unsigned)event->notify_rx.conn_handle);
+        }
         return 0;
     }
     if (event->type == BLE_GAP_EVENT_CONNECT) {

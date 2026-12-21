@@ -15,6 +15,13 @@ void data_relay_init(void);
 // 事件编号在 receiver_def.h 定义，不能按位或组合投递；未知事件消费时忽略。
 bool data_relay_event_push(uint8_t event);
 
+struct os_mbuf;
+
+// 将一份 BLE 通知或读取结果复制为字节向量入队，不保留 mbuf 指针。
+// 成功仅表示已入队；空指针、空数据、超过通用配置帧上限、复制失败或队列满时返回 false。
+// 普通任务及 NimBLE 回调可调用，不等待队列腾出空间；接收线程由启动蓝牙接收事件启动。
+bool data_relay_ble_push(const struct os_mbuf *om);
+
 // 将一份 HID 报告复制入队；普通任务调用，调用期间数据须保持有效且不变。
 // 成功仅表示已入队；空指针、零长度、超过 64 字节、队列已满或关闭时返回 false。
 bool data_relay_hid_push(const uint8_t *data, size_t length);

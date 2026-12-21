@@ -163,6 +163,22 @@ stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/
   任一状态实际变化且 DTR 为真时，将欢迎图案复制到 CDC 发送队列，
   不包含结尾 NUL，不在 USB 回调中等待发送完成；相同状态重复通知不发送。
 
+### BLE 接收队列
+
+- BLE 通知/指示与通用配置读取结果通过 data_relay_ble_push 复制入队；
+  队列容量为 10，元素类型为 std::vector<uint8_t>，仅保存完整 ATT 数据，
+  不附加连接句柄，单条最多 BLE_CONFIG_FRAME_MAX（260）字节。
+  支持链式 mbuf，回调返回后不保留协议栈指针；空数据、超长、复制失败或队列满时返回 false。
+- 描述符发现成功后仅投递写 CCCD 事件；handle_write_cccd 在 sent 为真时投递
+  RECEIVER_EVENT_START_BLE_RECEIVE。启动处理函数先 stop(true)，再设置回调并 start，
+  重启保留队列；线程启动前到达的数据先留在队列中。
+- BLE 接收线程以 20 ms 有限等待取包，再调用 receiver_config_receive 解析原有配置协议。
+  队列不携带连接来源信息，解析不再按连接句柄过滤；协议帧格式不变。
+
+主机回归入口为 python3 tests/run_receiver_ble_queue_test.py，使用真实队列、SafeThread
+及 receiver_config.c，检查链式数据复制、队列满/FIFO、异步解析及线程重启。
+该测试不替代固件完整编译和硬件上的 BLE 重连、并发及压力验证。
+
 ## 固件发送接口
 
 发送接口声明位于 `receive/main/receiver_usb.h`，实现位于 `receive/main/receiver_usb.c`。
