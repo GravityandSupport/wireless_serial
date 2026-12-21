@@ -1,6 +1,7 @@
 #include "data_relay.h"
 
 #include <vector>
+#include <cstdio>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -16,7 +17,9 @@
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
 #include "receiver_def.h"
-#include "receiver_events.h"
+#include "receiver_scan.h"
+#include "esp_netif.h"
+#include "esp_random.h"
 #include "system_state.h"
 #include "receiver_connect.h"
 #include "receiver_send.h"
@@ -97,9 +100,8 @@ static void hid_receive_task(void)
             switch (sub_function_code) { 
             case RECEIVER_HID_SUB_BLE_SCAN: { // 蓝牙扫描
                 // 实际扫描及结果上报由现有事件处理函数执行，不在 HID 线程中等待。
-                const esp_err_t rc = receiver_events_post(RECEIVER_EVENT_SCAN_BLE);
-                if (rc != ESP_OK) {
-                    ESP_LOGW("data_relay", "Scan event post failed; rc=%s", esp_err_to_name(rc));
+                if (!data_relay_event_push(RECEIVER_EVENT_SCAN_BLE)) {
+                    ESP_LOGW("data_relay", "Scan event enqueue failed");
                 }
                 break;
             }
@@ -112,10 +114,9 @@ static void hid_receive_task(void)
                 std::memcpy(state->await_ble_mac.val, payload + 1, sizeof(state->await_ble_mac.val));
                 system_state_unlock();
 
-                // 先完整保存地址再解锁投递；事件位会合并，处理时读取最新待连接地址。
-                const esp_err_t rc = receiver_events_post(RECEIVER_EVENT_CONNECT_BLE);
-                if (rc != ESP_OK) {
-                    ESP_LOGW("data_relay", "Connection event post failed; rc=%s", esp_err_to_name(rc));
+                // 先完整保存地址再解锁投递；处理时读取最新待连接地址。
+                if (!data_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
+                    ESP_LOGW("data_relay", "Connection event enqueue failed");
                 }
                 break;
             }
@@ -274,6 +275,105 @@ static void cdc_send_task(void)
 
 // =====================================================================================
 
+/* 首次使用时生成四位端口，后续复用；不因重复下发更换已由 UDP 监听的端口。 */
+static uint16_t ensure_local_port(void)
+{
+    system_state_lock();
+    system_state_t *state = system_state_get();
+    if (state->local_port == 0) {
+        state->local_port = (uint16_t)(1000 + esp_random() % 9000);
+    }
+    uint16_t port = state->local_port;
+    system_state_unlock();
+    return port;
+}
+
+static void handle_send_local_endpoint(void)
+{
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    uint16_t ipv4_handle = state->ble_ipv4_handle;
+    uint16_t port_handle = state->ble_port_handle;
+    system_state_unlock();
+    if (ipv4_handle == 0 || port_handle == 0) {
+        ESP_LOGW("data_relay", "Local endpoint write skipped; BLE is not ready");
+        return;
+    }
+
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    esp_netif_ip_info_t ip_info;
+    if (netif == NULL || !esp_netif_is_netif_up(netif)) {
+        ESP_LOGW("data_relay", "Local endpoint write skipped; AP interface is not up");
+        return;
+    }
+    esp_err_t err = esp_netif_get_ip_info(netif, &ip_info);
+    if (err != ESP_OK || ip_info.ip.addr == 0) {
+        ESP_LOGW("data_relay", "Local endpoint write skipped; AP IPv4 unavailable; rc=%d", err);
+        return;
+    }
+    char ipv4[16];
+    char port[6];
+    /* 首次端点下发可能早于 UDP 初始化，先生成端口，避免发送 0 被对端拒绝。 */
+    uint16_t local_port = ensure_local_port();
+    snprintf(ipv4, sizeof(ipv4), IPSTR, IP2STR(&ip_info.ip));
+    snprintf(port, sizeof(port), "%u", (unsigned)local_port);
+    if (!receiver_ble_send_data(ipv4_handle, ipv4, (uint16_t)strlen(ipv4))) {
+        ESP_LOGW("data_relay", "IPv4 write failed");
+        return;
+    }
+    ESP_LOGI("data_relay", "IPv4 write succeeded");
+
+    if (!receiver_ble_send_data(port_handle, port, (uint16_t)strlen(port))) {
+        ESP_LOGW("data_relay", "Port write failed");
+        return;
+    }
+    ESP_LOGI("data_relay", "Port write succeeded");
+}
+
+// ======================================================================
+
+static void handle_start_udp(void)
+{
+    ensure_local_port();
+    char remote_ip[sizeof(((system_state_t *)0)->remote_ip)];
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    uint16_t local_port = state->local_port;
+    uint16_t remote_port = state->remote_port;
+    memcpy(remote_ip, state->remote_ip, sizeof(remote_ip));
+    system_state_unlock();
+    remote_ip[sizeof(remote_ip) - 1] = '\0';
+
+    ESP_LOGI("data_relay", "Start UDP; local_port=%u remote=%s:%u",
+             (unsigned)local_port, remote_ip, (unsigned)remote_port);
+    /* 状态中没有本地 IP，监听所有网卡；初始化会等待旧线程退出，不能持有状态锁调用。 */
+    if (!data_relay_udp_init("0.0.0.0", local_port, remote_ip, remote_port)) {
+        ESP_LOGE("data_relay", "Failed to initialize data relay; local_port=%u remote=%s:%u", (unsigned)local_port, remote_ip, (unsigned)remote_port);
+    }
+}
+
+static void handle_connect_ble(void)
+{
+    system_state_lock();
+    ble_addr_t address = system_state_get()->await_ble_mac;
+    system_state_unlock();
+
+    int rc = receiver_connect_device(&address);
+    /* 根据 rc 上报请求失败；实际连接结果仍由连接回调异步上报。 */
+    if (rc != 0) {
+        ESP_LOGW("data_relay", "BLE connection request failed; rc=%d", rc);
+        uint8_t status = RECEIVER_HID_CONNECT_FAILED; /* 连接请求失败，使用连接状态宏。 */
+        receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
+    }
+}
+
+static void handle_scan_ble(void)
+{
+    int rc = ble_scan_once(2500);
+    uint8_t status = rc == 0 ? RECEIVER_HID_SCAN_STARTED : RECEIVER_HID_SCAN_FAILED;
+    receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+}
+
 static void handle_write_cccd(void)
 {
     system_state_lock();
@@ -396,6 +496,18 @@ static void event_task(void)
 
         // 固定事件直接分发到本文件处理函数，不再维护动态注册表。
         switch (event) {
+        case RECEIVER_EVENT_SCAN_BLE:
+            handle_scan_ble();
+            break;
+        case RECEIVER_EVENT_CONNECT_BLE:
+            handle_connect_ble();
+            break;
+        case RECEIVER_EVENT_START_UDP:
+            handle_start_udp();
+            break;
+        case RECEIVER_EVENT_SEND_LOCAL_ENDPOINT:
+            handle_send_local_endpoint();
+            break;
         case RECEIVER_EVENT_WRITE_CCCD:
             handle_write_cccd();
             break;

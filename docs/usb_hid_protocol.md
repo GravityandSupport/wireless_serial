@@ -148,6 +148,21 @@ stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/
 - 本地端口在首次 AP 启动前生成四位数 `1000..9999`；`handle_send_local_endpoint`
   按需生成并复用该值，不在每次下发时改动端口，UDP 模块保持原样。
 
+## 接收端本机事件分发
+
+- BLE 扫描、指定地址连接、UDP 启动和本地端点下发统一调用
+  data_relay_event_push 入队，由 data_relay.cpp 的事件线程串行处理；
+  事件编号集中定义在 receiver_def.h，不是位掩码，不能按位或组合投递。
+  队列满时返回 false，由调用方记录失败；入队成功不表示业务执行成功。
+- 本地端点下发直接调用 receiver_ble_send_data：先写 IPv4 文本，确认成功后再写
+  端口文本，两者均不含结尾 NUL；等待 BLE 写入期间不持有系统状态锁。
+- receiver_events_init 保留为空初始化接口，旧事件组、处理任务和
+  receiver_events_post 接口已移除；独立的按键等待队列仍保留。
+  原本无处理逻辑的远端端点刷新事件不再投递，收到远端端口后投递 UDP 启动事件。
+- CDC 的 on_line_state_changed 直接保存并处理 DTR/RTS；沿用当前代码的判断：
+  任一状态实际变化且 DTR 为真时，将欢迎图案复制到 CDC 发送队列，
+  不包含结尾 NUL，不在 USB 回调中等待发送完成；相同状态重复通知不发送。
+
 ## 固件发送接口
 
 发送接口声明位于 `receive/main/receiver_usb.h`，实现位于 `receive/main/receiver_usb.c`。

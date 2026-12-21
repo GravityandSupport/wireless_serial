@@ -62,10 +62,7 @@ typedef struct {
     char pass[WIFI_PASSWORD_MAX + 1];
     bool use_custom_wifi_credentials; /* false：AP 事件中生成随机凭据；true：使用上面的自定义值。 */
 
-    /* 本地业务监听端口，1..65535；0 表示未配置，不通过 BLE 下发。
-     * 在持有系统状态锁时设置；与网络服务实际使用的端口保持一致。
-     */
-    uint16_t local_port;
+    uint16_t local_port; /* 本地udp监听端口号 */
 
     /* CDC→UDP 的目标 IPv4 文本（点分十进制，最多 15 字符 + NUL）和 UDP 端口；
      * 由通用 BLE 配置的二进制 IP/端口帧赋值，读取/写入时持有系统状态锁。 */

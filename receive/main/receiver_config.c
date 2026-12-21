@@ -1,5 +1,6 @@
 #include "receiver_config.h"
-#include "receiver_events.h"
+#include "receiver_def.h"
+#include "data_relay.h"
 #include "system_state.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
@@ -55,17 +56,14 @@ void receiver_config_receive(uint16_t connection, struct os_mbuf *om)
     }
     system_state_unlock();
     if (frame[3] == BLE_CONFIG_FUNC_UDP_PORT){
-        esp_err_t rc = receiver_events_post(RECEIVER_EVENT_START_UDP);
-        if (rc == ESP_OK) {
+        bool posted = data_relay_event_push(RECEIVER_EVENT_START_UDP);
+        if (posted) {
             /* 入队成功仅表示事件已投递，实际初始化结果由中继模块记录。 */
             ESP_LOGI("receiver_config", "Start UDP event posted");
         } else {
-            ESP_LOGE("receiver_config", "Failed to post start UDP event; rc=%s", esp_err_to_name(rc));
+            ESP_LOGE("receiver_config", "Failed to enqueue start UDP event");
         }
     }
-    /* 不在 BLE 回调重启 UDP 或等待网络，由普通事件任务更新既有 socket 的发送目标。 */
-    esp_err_t rc = receiver_events_post(RECEIVER_EVENT_UPDATE_REMOTE_ENDPOINT);
-    if (rc != ESP_OK) ESP_LOGW("receiver_config", "Endpoint event failed: %s", esp_err_to_name(rc));
 }
 
 static int config_read_complete(uint16_t connection, const struct ble_gatt_error *error,

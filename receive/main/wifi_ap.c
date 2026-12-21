@@ -11,7 +11,8 @@
 #include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_wifi.h"
-#include "receiver_events.h"
+#include "receiver_def.h"
+#include "data_relay.h"
 
 static const char *TAG = "receiver_ap";
 static _lock_t api_lock;
@@ -55,9 +56,8 @@ static void ap_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         const wifi_event_ap_staconnected_t *event = data;
         ESP_LOGI(TAG, "Station " MACSTR " joined, AID=%d", MAC2STR(event->mac), event->aid);
 
-        esp_err_t rc = receiver_events_post(RECEIVER_EVENT_SEND_LOCAL_ENDPOINT);
-        if (rc != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to post local endpoint event; rc=%d", rc);
+        if (!data_relay_event_push(RECEIVER_EVENT_SEND_LOCAL_ENDPOINT)) {
+            ESP_LOGE(TAG, "Failed to enqueue local endpoint event");
         }
     } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
         const wifi_event_ap_stadisconnected_t *event = data;

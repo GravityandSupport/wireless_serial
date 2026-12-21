@@ -6,7 +6,7 @@
 #include "esp_log.h"
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
-#include "receiver_events.h"
+#include "receiver_def.h"
 #include "system_state.h"
 #include "receiver_ota.h"
 #include "data_relay.h"
@@ -103,13 +103,13 @@ static void hid_receive_task(void *arg)
                         }
                         system_state_unlock();
                         if (status == RECEIVER_HID_SCAN_STARTED) {
-                            esp_err_t rc = receiver_events_post(RECEIVER_EVENT_SCAN_BLE);
-                            if (rc == ESP_OK) {
+                            bool posted = data_relay_event_push(RECEIVER_EVENT_SCAN_BLE);
+                            if (posted) {
                                 /* 最终启动结果由扫描模块异步回复，此处不提前报告成功。 */
                                 break;
                             }
                             status = RECEIVER_HID_SCAN_FAILED;
-                            ESP_LOGW(TAG, "Scan event post failed; rc=%s", esp_err_to_name(rc));
+                            ESP_LOGW(TAG, "Failed to enqueue scan event");
                         }
                     }
                     bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
@@ -131,9 +131,8 @@ static void hid_receive_task(void *arg)
                     state->await_ble_mac.type = data[0];
                     memcpy(state->await_ble_mac.val, data + 1, sizeof(state->await_ble_mac.val));
                     system_state_unlock();
-                    esp_err_t rc = receiver_events_post(RECEIVER_EVENT_CONNECT_BLE);
-                    if (rc != ESP_OK) {
-                        ESP_LOGW(TAG, "BLE connection event post failed; rc=%s", esp_err_to_name(rc));
+                    if (!data_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
+                        ESP_LOGW(TAG, "Failed to enqueue BLE connection event");
                     }
                     ESP_LOGI(TAG, "HID command: connect BLE; address bytes=%u", (unsigned)data_length);
                     ESP_LOG_BUFFER_HEXDUMP(TAG, data, data_length, ESP_LOG_INFO);
@@ -314,6 +313,25 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
     }
 }
 
+static const char hello_logo[] = {
+    "\n\n"
+    "              #########         #########   ##############################   #########                        #########                        #####################  \n"
+    "             #########         #########   ##############################   #########                        #########                        #####################  \n"
+    "            #########         #########   ##############################   #########                        #########                        #####################  \n"
+    "           #########         #########   #########                        #########                        #########                        #########   #########  \n"
+    "          #########         #########   #########                        #########                        #########                        #########   #########  \n"
+    "         #########         #########   #########                        #########                        #########                        #########   #########  \n"
+    "        ###########################   ##############################   #########                        #########                        #########   #########  \n"
+    "       ###########################   ##############################   #########                        #########                        #########   #########  \n"
+    "      ###########################   ##############################   #########                        #########                        #########   #########  \n"
+    "     #########         #########   #########                        #########                        #########                        #########   #########  \n"
+    "    #########         #########   #########                        #########                        #########                        #########   #########  \n"
+    "   #########         #########   #########                        #########                        #########                        #########   #########  \n"
+    "  #########         #########   ##############################   ##############################   ##############################   #####################  \n"
+    " #########         #########   ##############################   ##############################   ##############################   #####################  \n"
+    "#########         #########   ##############################   ##############################   ##############################   #####################  \n"
+};
+
 static void on_line_state_changed(int itf, cdcacm_event_t *event)
 {
     if (event->type != CDC_EVENT_LINE_STATE_CHANGED) {
@@ -323,16 +341,18 @@ static void on_line_state_changed(int itf, cdcacm_event_t *event)
     bool rts = event->line_state_changed_data.rts;
     system_state_lock();
     system_state_t *state = system_state_get();
-    bool dtr_changed = state->dtr_state != dtr || state->rts_state != rts;
+    bool line_state_changed = state->dtr_state != dtr || state->rts_state != rts;
     state->dtr_state = dtr;
     state->rts_state = rts;
     system_state_unlock();
-    /* 先保存最新状态并解锁，再投递事件；RTS 单独变化及重复 DTR 不触发此事件。 */
-    if (dtr_changed) {
+    /* 状态变化后直接处理；图案仅复制入队，由 CDC 发送线程异步发送。 */
+    if (line_state_changed) {
         ESP_LOGI(TAG, "CDC line state changed: DTR=%d RTS=%d", dtr, rts);
-        esp_err_t rc = receiver_events_post(RECEIVER_EVENT_CDC_DTR_RTS_CHANGED);
-        if (rc != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to post CDC DTR/RTS change event; rc=%s", esp_err_to_name(rc));
+        if (dtr) {
+            /* 不包含结尾 NUL，回调不等待 USB 发送完成。 */
+            if (!data_relay_udp_push((const uint8_t *)hello_logo, sizeof(hello_logo) - 1)) {
+                ESP_LOGW(TAG, "CDC logo enqueue failed");
+            }
         }
     }
 }

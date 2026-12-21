@@ -85,10 +85,9 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
     
     ESP_ERROR_CHECK(system_state_init());
-    ESP_ERROR_CHECK(receiver_events_init());
     /* 提前启动中继 HID 消费线程，确保 USB 启用后的首条命令能被处理。 */
     data_relay_init();
-    /* HID 任务会访问系统状态及事件组，必须在二者初始化成功后启用 USB。 */
+    /* HID 任务会访问系统状态及中继队列，必须在二者初始化成功后启用 USB。 */
     ESP_ERROR_CHECK(receiver_usb_init());
     /* AP 由启动事件开启；BLE 就绪后投递该事件，不再在开机阶段启动 AP。 */
 
