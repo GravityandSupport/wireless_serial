@@ -27,7 +27,6 @@
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
-#include "receiver.h"
 #include "receiver_usb.h"
 #include "data_relay.h"
 #include "receiver_connect.h"

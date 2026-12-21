@@ -89,8 +89,7 @@ static esp_err_t init_ap(void)
         ap_netif = NULL;
         return err;
     }
-    err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                             ap_event, NULL, &wifi_handler);
+    err = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, ap_event, NULL, &wifi_handler);
     if (err != ESP_OK) {
         esp_wifi_deinit();
         esp_netif_destroy_default_wifi(ap_netif);

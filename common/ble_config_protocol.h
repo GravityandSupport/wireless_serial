@@ -4,17 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-/* 通用配置帧：ASCII 帧头 BLE(42 4C 45) + 功能码 + 数据长度 + 二进制数据。
- * 长度只计算数据，不含 5 字节头；一个 ATT 值为一帧，不做拼接或尾部填充。 */
-#define BLE_CONFIG_HEADER_SIZE 5
-#define BLE_CONFIG_DATA_MAX 255
-#define BLE_CONFIG_FRAME_MAX (BLE_CONFIG_HEADER_SIZE + BLE_CONFIG_DATA_MAX)
-/* 发送端→接收端：STA IPv4，4 字节网络顺序地址，不是 ASCII 文本。 */
-#define BLE_CONFIG_FUNC_IPV4 0x02
-/* 发送端→接收端：UDP 接收端口，4 字节无符号大端整数，有效值 1000..9999。 */
-#define BLE_CONFIG_FUNC_UDP_PORT 0x03
-/* UUID 33333333-2222-2222-1111-111100000006，沿用既有服务中的 UUID 编号。 */
-#define BLE_CONFIG_UUID_INIT BLE_UUID128_INIT(0x06, 0, 0, 0, 0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33)
+/* 协议宏统一在 receiver_def.h 维护，两端通过本头文件引用同一份定义。 */
+#include "../receive/main/receiver_def.h"
 
 static inline bool ble_config_frame_valid(const uint8_t *frame, size_t length)
 {

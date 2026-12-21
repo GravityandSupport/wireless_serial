@@ -1,66 +1,7 @@
 #include "receiver_config.h"
-#include "receiver_def.h"
 #include "data_relay.h"
 #include "system_state.h"
-#include "lwip/inet.h"
-#include "lwip/sockets.h"
 #include "esp_log.h"
-
-void receiver_config_receive(const uint8_t *frame, size_t length)
-{
-    ESP_LOGI("receiver_config", "Configuration RX; length=%u", (unsigned)length);
-    if (frame == NULL || length > BLE_CONFIG_FRAME_MAX || length < BLE_CONFIG_HEADER_SIZE) {
-        ESP_LOGW("receiver_config", "Invalid general configuration frame");
-        return;
-    }
-    /* 仅打印队列保存的实际字节；在协议校验前输出，便于定位帧头及长度错误。 */
-    ESP_LOG_BUFFER_HEX_LEVEL("receiver_config", frame, length, ESP_LOG_INFO);
-    if (!ble_config_frame_valid(frame, length)) {
-        ESP_LOGW("receiver_config", "Invalid general configuration frame");
-        return;
-    }
-    ESP_LOGI("receiver_config", "Configuration frame; function=0x%02X data_length=%u",
-             (unsigned)frame[3], (unsigned)frame[4]);
-    /* 当前仅实现两个 4 字节整数协议；未知功能码不改变系统配置。 */
-    if (frame[4] != 4 || (frame[3] != BLE_CONFIG_FUNC_IPV4 && frame[3] != BLE_CONFIG_FUNC_UDP_PORT))
-        return;
-    const uint8_t *data = frame + BLE_CONFIG_HEADER_SIZE;
-    char ipv4[16] = {0};
-    uint32_t port = 0;
-    if (frame[3] == BLE_CONFIG_FUNC_IPV4) {
-        struct in_addr address;
-        memcpy(&address.s_addr, data, 4);
-        if (address.s_addr == htonl(INADDR_ANY) || address.s_addr == htonl(INADDR_BROADCAST) ||
-            IN_MULTICAST(ntohl(address.s_addr)) ||
-            inet_ntop(AF_INET, &address, ipv4, sizeof(ipv4)) == NULL) return;
-    } else {
-        port = ble_config_read_u32(data);
-        ESP_LOGI("receiver_config", "Received remote UDP port=%lu", (unsigned long)port);
-        if (port < 1000 || port > 9999) return;
-    }
-    if (frame[3] == BLE_CONFIG_FUNC_IPV4) {
-        ESP_LOGI("receiver_config", "Received remote IPv4=%s", ipv4);
-    }
-    system_state_lock();
-    system_state_t *state = system_state_get();
-    if (frame[3] == BLE_CONFIG_FUNC_IPV4) {
-        memcpy(state->remote_ip, ipv4, sizeof(ipv4));
-        /* IP 帧是新一轮端点快照的起点，后续端口到达前暂停向旧端点发送。 */
-        state->remote_port = 0;
-    } else {
-        state->remote_port = (uint16_t)port;
-    }
-    system_state_unlock();
-    if (frame[3] == BLE_CONFIG_FUNC_UDP_PORT){
-        bool posted = data_relay_event_push(RECEIVER_EVENT_START_UDP);
-        if (posted) {
-            /* 入队成功仅表示事件已投递，实际初始化结果由中继模块记录。 */
-            ESP_LOGI("receiver_config", "Start UDP event posted");
-        } else {
-            ESP_LOGE("receiver_config", "Failed to enqueue start UDP event");
-        }
-    }
-}
 
 static int config_read_complete(uint16_t connection, const struct ble_gatt_error *error,
                                  struct ble_gatt_attr *attr, void *arg)

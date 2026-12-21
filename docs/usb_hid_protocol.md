@@ -172,7 +172,9 @@ stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/
 - 描述符发现成功后仅投递写 CCCD 事件；handle_write_cccd 在 sent 为真时投递
   RECEIVER_EVENT_START_BLE_RECEIVE。启动处理函数先 stop(true)，再设置回调并 start，
   重启保留队列；线程启动前到达的数据先留在队列中。
-- BLE 接收线程以 20 ms 有限等待取包，再调用 receiver_config_receive 解析原有配置协议。
+- BLE 接收线程以 20 ms 有限等待取包，先校验至少 5 字节、BLE 帧头及精确数据长度，
+  再按 received[3] 的功能码在任务 switch 分支内处理 IPv4 和端口；未知功能码忽略。
+  IPv4 仍为 4 字节网络序，端口仍为 4 字节大端且限 1000..9999，协议格式不变。
   队列不携带连接来源信息，解析不再按连接句柄过滤；协议帧格式不变。
 
 主机回归入口为 python3 tests/run_receiver_ble_queue_test.py，使用真实队列、SafeThread

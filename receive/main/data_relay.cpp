@@ -9,6 +9,7 @@
 
 #include "esp_log.h"
 #include "esp_pthread.h"
+#include "lwip/inet.h"
 #include "lwip/sockets.h"
 
 #include "ThreadSafeBoundedQueue.h"
@@ -97,7 +98,54 @@ static void ble_receive_task(void)
         if (!ble_data_queue.timed_pop(received, 20)) {
             continue;
         }
-        receiver_config_receive(received.data(), received.size());
+        // 先确认完整帧头，再访问功能码和长度；一个 ATT 值必须恰好是一帧。
+        if (received.size() < BLE_CONFIG_HEADER_SIZE || received.size() > BLE_CONFIG_FRAME_MAX ||
+            received[0] != 'B' || received[1] != 'L' || received[2] != 'E' ||
+            received.size() != BLE_CONFIG_HEADER_SIZE + static_cast<size_t>(received[4])) {
+            continue;
+        }
+        const uint8_t function_code = received[3];
+        const uint8_t data_length = received[4];
+        const uint8_t *payload = received.data() + BLE_CONFIG_HEADER_SIZE;
+
+        switch (function_code) {
+        case BLE_CONFIG_FUNC_IPV4: { // 发送端→接收端：4 字节网络序 IPv4。
+            if (data_length != 4) { break; }
+            struct in_addr address = {};
+            std::memcpy(&address.s_addr, payload, sizeof(address.s_addr));
+            char ipv4[sizeof(((system_state_t *)0)->remote_ip)] = {};
+            // 不接受未指定、广播和组播地址，转换成功后才更新共享端点。
+            if (address.s_addr == htonl(INADDR_ANY) || address.s_addr == htonl(INADDR_BROADCAST) ||
+                IN_MULTICAST(ntohl(address.s_addr)) || inet_ntop(AF_INET, &address, ipv4, sizeof(ipv4)) == nullptr) {
+                break;
+            }
+            system_state_lock();
+            system_state_t *state = system_state_get();
+            std::memcpy(state->remote_ip, ipv4, sizeof(ipv4));
+            // IP 标记新一轮端点快照，先清除旧端口，等待后续端口帧补齐。
+            state->remote_port = 0;
+            system_state_unlock();
+            ESP_LOGI("data_relay", "Received remote IPv4=%s", ipv4);
+            break;
+        }
+        case BLE_CONFIG_FUNC_UDP_PORT: { // 发送端→接收端：4 字节大端端口，1000..9999。
+            if (data_length != 4) { break; }
+            const uint32_t port = ble_config_read_u32(payload);
+            if (port < 1000 || port > 9999) { break; }
+            system_state_lock();
+            system_state_get()->remote_port = static_cast<uint16_t>(port);
+            system_state_unlock();
+            // 先发布端口再解锁投递；网络初始化由事件线程执行，不持状态锁等待。
+            if (!data_relay_event_push(RECEIVER_EVENT_START_UDP)) {
+                ESP_LOGW("data_relay", "Failed to enqueue start UDP event");
+            }
+            ESP_LOGI("data_relay", "Received remote UDP port=%lu", (unsigned long)port);
+            break;
+        }
+        default:
+            // 未定义或尚未实现的功能码不改变配置，也不触发业务事件。
+            break;
+        }
     }
 }
 
@@ -470,11 +518,6 @@ static void handle_start_ap(void)
     // 自动模式在每次 AP 事件中生成局部凭据，不占用系统状态，也不持锁生成。
     if (!use_custom_credentials) {
         receiver_wifi_ap_generate_credentials(ssid, pass);
-    }
-    // 保持原流程：无效配置不停止 AP，Wi-Fi 启停及事件投递均在状态锁外执行。
-    if (!wifi_credentials_valid(ssid, pass)) {
-        ESP_LOGW("data_relay", "AP start skipped; invalid custom SSID/password");
-        return;
     }
     esp_err_t rc = receiver_wifi_ap_stop();
     if (rc == ESP_OK) {

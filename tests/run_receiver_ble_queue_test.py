@@ -58,6 +58,8 @@ harness=r'''
 #include <cassert>
 #include <cstring>
 #include <cstdio>
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "ThreadSafeBoundedQueue.h"
 #include "safe_thread.h"
 #include "receiver_config.h"
@@ -133,7 +135,36 @@ int main(){
  port[7]=0x15;port[8]=0xB3;assert(data_relay_ble_push(&port_om));
  handle_start_ble_receive();assert(wait_port(5555));
  handle_start_ble_receive();ble_receive_thread.stop(true);assert(udp_events==2);
- receiver_config_receive(nullptr,9);receiver_config_receive(port,4);
+ // 无效帧后放一条合法端口作为消费屏障，确认坏包不修改端点或额外投递事件。
+ const std::vector<std::vector<uint8_t>> invalid_frames = {
+  {'B','L','E',2},                            // 帧头不足 5 字节。
+  {'X','L','E',2,4,10,0,0,1},                // 错误帧头。
+  {'B','L','E',2,4,10,0,0},                  // 声明长度大于实际长度。
+  {'B','L','E',2,3,10,0,0,1},                // 实际长度大于声明长度。
+  {'B','L','E',2,3,10,0,0},                  // IPv4 数据不足 4 字节。
+  {'B','L','E',2,4,0,0,0,0},                 // 未指定地址。
+  {'B','L','E',2,4,255,255,255,255},         // 广播地址。
+  {'B','L','E',2,4,224,0,0,1},               // 组播地址。
+  {'B','L','E',3,0},                         // 端口数据为空。
+  {'B','L','E',3,4,0,0,3,231},               // 端口低于 1000。
+  {'B','L','E',3,4,0,0,39,16},               // 端口高于 9999。
+  {'B','L','E',3,4,0,1,3,232},               // 不得截断 32 位整数后接受。
+  {'B','L','E',0x7f,4,10,0,0,1},            // 未知功能码。
+ };
+ // 每批不超过队列容量，避免把队列满丢包误认为协议拒绝。
+ for (const auto &frame : invalid_frames) {
+  os_mbuf bad={(uint8_t *)frame.data(),(uint16_t)frame.size(),(uint16_t)frame.size(),nullptr};
+  assert(data_relay_ble_push(&bad));
+  ++port[8];assert(data_relay_ble_push(&port_om));
+  handle_start_ble_receive();assert(wait_port(ble_config_read_u32(port+5)));
+  ble_receive_thread.stop(true);
+  assert(!strcmp(state.remote_ip,"192.168.4.2"));
+ }
+ assert(udp_events==2+invalid_frames.size());
+ // IPv4 更新必须清除旧端口，且不主动启动 UDP。
+ ip[8]=3;assert(data_relay_ble_push(&ip_om));
+ handle_start_ble_receive();assert(wait_port(0));ble_receive_thread.stop(true);
+ assert(!strcmp(state.remote_ip,"192.168.4.3") && udp_events==2+invalid_frames.size());
  state.ble_config_cccd_handle=12;
  write_ok=false;handle_write_cccd();assert(posted_events.empty() && terminated==1 && last_status==RECEIVER_HID_CONNECT_FAILED);
  write_ok=true;handle_write_cccd();assert(posted_events==std::vector<uint8_t>({RECEIVER_EVENT_START_BLE_RECEIVE,RECEIVER_EVENT_WIFI_AP}) && last_status==RECEIVER_HID_CONNECT_SUCCESS);
