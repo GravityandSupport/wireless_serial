@@ -9,7 +9,7 @@
 #include "receiver_events.h"
 #include "receiver_usb.h"
 #include "host/ble_att.h"
-#include "receiver_config.h"
+#include "receiver_def.h"
 #include "data_relay.h"
 
 static const char *TAG = "receiver_connect";

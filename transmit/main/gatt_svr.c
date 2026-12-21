@@ -32,6 +32,7 @@
 #include "wifi_station.h"
 #include "udp_sender.h"
 #include "transmit_config.h"
+#include "../../receive/main/receiver_def.h"
 
 static const char *TAG = "gatt_svr";
 

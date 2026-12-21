@@ -3,6 +3,25 @@
 #include "wifi_station.h"
 #include "udp_sender.h"
 #include "esp_log.h"
+#include <string.h>
+#include "../../receive/main/receiver_def.h"
+
+/* 校验发送端收到的一份完整 ATT 配置帧；不接受尾部填充或跨 ATT 拼帧。 */
+static bool ble_config_frame_valid(const uint8_t *frame, size_t length)
+{
+    return frame && length >= BLE_CONFIG_HEADER_SIZE &&
+           frame[0] == 'B' && frame[1] == 'L' && frame[2] == 'E' &&
+           length == BLE_CONFIG_HEADER_SIZE + (size_t)frame[4];
+}
+
+/* 端口用 4 字节大端二进制上报，不按主机序或 ASCII 发送。 */
+static void ble_config_write_u32(uint8_t data[4], uint32_t number)
+{
+    data[0] = (uint8_t)(number >> 24);
+    data[1] = (uint8_t)(number >> 16);
+    data[2] = (uint8_t)(number >> 8);
+    data[3] = (uint8_t)number;
+}
 
 uint16_t transmit_config_handle;
 static struct ble_npl_callout report_callout;
@@ -39,7 +58,14 @@ static void report_endpoint(struct ble_npl_event *event)
                 ble_config_write_u32(data, reported_port);
             }
             uint8_t frame[BLE_CONFIG_HEADER_SIZE + 4];
-            size_t length = ble_config_build(frame, function, data, sizeof(data));
+            /* 上报固定为 4 字节数据，长度字段不含 5 字节头；直接组装完整 ATT 值。 */
+            frame[0] = 'B';
+            frame[1] = 'L';
+            frame[2] = 'E';
+            frame[3] = function;
+            frame[4] = sizeof(data);
+            memcpy(frame + BLE_CONFIG_HEADER_SIZE, data, sizeof(data));
+            const size_t length = sizeof(frame);
             struct os_mbuf *om = ble_hs_mbuf_from_flat(frame, length);
             if (om) {
                 /* 先置 pending，兼容协议栈同步发出发送事件；API 总会消费 om。 */

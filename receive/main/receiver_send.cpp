@@ -36,8 +36,7 @@ extern "C" bool receiver_ble_send_data(uint16_t value_handle, const void *data, 
     system_state_unlock();
     if (connection == BLE_HS_CONN_HANDLE_NONE) { return false; }
 
-    const int rc = ble_gattc_write_flat(
-        connection, value_handle, data, length, write_complete, reinterpret_cast<void *>(static_cast<uintptr_t>(key)));
+    const int rc = ble_gattc_write_flat(connection, value_handle, data, length, write_complete, reinterpret_cast<void *>(static_cast<uintptr_t>(key)));
     if (rc != 0) { return false; }
 
     // 回调可以先于 pop 到达；独占消费本键结果，收到失败结果立即返回 false。

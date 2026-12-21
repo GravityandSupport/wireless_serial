@@ -1,7 +1,6 @@
 #ifndef TRANSMIT_CONFIG_H
 #define TRANSMIT_CONFIG_H
 #include "host/ble_hs.h"
-#include "../../common/ble_config_protocol.h"
 extern uint16_t transmit_config_handle;
 /* GATT 读写和 GAP 回调均在 NimBLE 主机任务执行，模块不跨任务共享帧缓冲。 */
 int transmit_config_access(uint16_t conn, uint16_t attr,

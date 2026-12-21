@@ -17,7 +17,11 @@ bool data_relay_event_push(uint8_t event);
 
 struct os_mbuf;
 
-// 将一份 BLE 通知或读取结果复制为字节向量入队，不保留 mbuf 指针。
+// 普通任务同步写入 BLE 通用配置，内部直接组帧；不可从 NimBLE 主机回调或 ISR 调用。
+// length=0 允许 data=NULL；不拆分长写，使用底层发送接口的 100 ms 等待并返回其成败。
+bool receiver_config_write(uint8_t function, const uint8_t *data, uint8_t length);
+
+// 将一份 BLE 通知或指示复制为字节向量入队，不保留 mbuf 指针。
 // 成功仅表示已入队；空指针、空数据、超过通用配置帧上限、复制失败或队列满时返回 false。
 // 普通任务及 NimBLE 回调可调用，不等待队列腾出空间；接收线程由启动蓝牙接收事件启动。
 bool data_relay_ble_push(const struct os_mbuf *om);

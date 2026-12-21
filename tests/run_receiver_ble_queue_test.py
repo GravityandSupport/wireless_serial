@@ -1,6 +1,6 @@
 """主机侧 BLE 接收回归：运行 python3 tests/run_receiver_ble_queue_test.py。
 
-提取生产代码中的入队、消费及重启逻辑，编译真实 receiver_config.c，
+提取生产代码中的组帧、入队、消费及重启逻辑，
 使用真实队列和 SafeThread，受控桩模拟 NimBLE mbuf 及系统状态。
 不替代 ESP-IDF 完整编译或硬件上的 BLE 并发、重连和压力测试。
 """
@@ -10,7 +10,9 @@ root=Path(__file__).resolve().parents[1]
 b=root/'receive/main'
 relay=(b/'data_relay.cpp').read_text()
 queue=relay[relay.index('constexpr size_t BLE_DATA_QUEUE_CAPACITY'):relay.index('// 事件按编号逐条保存')]
-worker=relay[relay.index('extern "C" bool data_relay_ble_push'):relay.index('extern "C" bool data_relay_hid_push')]
+worker=relay[relay.index('static uint32_t ble_config_read_u32'):relay.index('extern "C" bool data_relay_hid_push')]
+transmit=(root/'transmit/main/transmit_config.c').read_text()
+transmit_helpers=transmit[transmit.index('static bool ble_config_frame_valid'):transmit.index('uint16_t transmit_config_handle;')]
 connect=(b/'receiver_connect.c').read_text()
 notify=connect[connect.index('    if (event->type == BLE_GAP_EVENT_NOTIFY_RX)'):connect.index('    if (event->type == BLE_GAP_EVENT_CONNECT)')]
 assert 'receiver_config_receive' not in notify
@@ -62,7 +64,7 @@ harness=r'''
 #include "lwip/sockets.h"
 #include "ThreadSafeBoundedQueue.h"
 #include "safe_thread.h"
-#include "receiver_config.h"
+#include "receiver_send.h"
 #include "data_relay.h"
 #include "receiver_def.h"
 #include "system_state.h"
@@ -72,6 +74,9 @@ static std::mutex state_mutex;
 static std::atomic<unsigned> udp_events{0};
 static bool flatten_fail=false;
 static bool write_ok=true;
+static std::vector<uint8_t> written_frame;
+static uint16_t written_handle;
+static unsigned write_calls=0;
 static std::vector<uint8_t> posted_events;
 static uint8_t last_status;
 static unsigned terminated=0;
@@ -84,7 +89,11 @@ extern "C" bool data_relay_event_push(uint8_t event){if(event==RECEIVER_EVENT_ST
 #define BLE_ERR_REM_USER_CONN_TERM 19
 static void send_connection_status(uint8_t status){last_status=status;}
 static int ble_gap_terminate(uint16_t,uint8_t){++terminated;return 0;}
-extern "C" bool receiver_ble_send_data(uint16_t,const void *,uint16_t){return write_ok;}
+extern "C" bool receiver_ble_send_data(uint16_t handle,const void *data,uint16_t length){
+ ++write_calls;written_handle=handle;
+ written_frame.assign((const uint8_t *)data,(const uint8_t *)data+length);
+ return write_ok;
+}
 extern "C" int ble_gattc_read(uint16_t,uint16_t,int (*)(uint16_t,const ble_gatt_error *,ble_gatt_attr *,void *),void *){return 0;}
 extern "C" int ble_hs_mbuf_to_flat(const os_mbuf *om,void *data,uint16_t length,uint16_t *){
  if(flatten_fail)return -1;
@@ -92,7 +101,7 @@ extern "C" int ble_hs_mbuf_to_flat(const os_mbuf *om,void *data,uint16_t length,
  for(;om;om=om->next){if(offset+om->len>length)return -1;memcpy((uint8_t *)data+offset,om->data,om->len);offset+=om->len;}
  return offset==length?0:-1;
 }
-'''+queue+r'''
+'''+transmit_helpers+queue+r'''
 SafeThread ble_receive_thread;
 '''+worker+cccd+r'''
 #define BLE_GAP_EVENT_NOTIFY_RX 1
@@ -109,6 +118,34 @@ static bool wait_port(uint16_t port){
  return false;
 }
 int main(){
+ // 直接运行迁移后的生产写入函数，确认帧头、长度和二进制数据不变。
+ state.ble_config_handle=41;
+ const uint8_t outgoing[]={192,168,4,2};
+ assert(receiver_config_write(BLE_CONFIG_FUNC_IPV4,outgoing,sizeof(outgoing)));
+ assert(written_handle==41 && written_frame==std::vector<uint8_t>({'B','L','E',2,4,192,168,4,2}));
+ assert(ble_config_frame_valid(written_frame.data(),written_frame.size()));
+ assert(!ble_config_frame_valid(nullptr,9));
+ for(size_t n=0;n<written_frame.size();++n)assert(!ble_config_frame_valid(written_frame.data(),n));
+ auto bad_frame=written_frame;bad_frame[0]='X';assert(!ble_config_frame_valid(bad_frame.data(),bad_frame.size()));
+ bad_frame=written_frame;bad_frame.push_back(0);assert(!ble_config_frame_valid(bad_frame.data(),bad_frame.size()));
+ const unsigned calls_before=write_calls;
+ assert(!receiver_config_write(0x7f,nullptr,1) && write_calls==calls_before);
+ assert(receiver_config_write(0x7f,nullptr,0));
+ assert(written_frame==std::vector<uint8_t>({'B','L','E',0x7f,0}));
+ std::vector<uint8_t> max_payload(BLE_CONFIG_DATA_MAX);
+ for(size_t i=0;i<max_payload.size();++i)max_payload[i]=(uint8_t)i;
+ assert(receiver_config_write(0x7f,max_payload.data(),(uint8_t)max_payload.size()));
+ assert(written_frame.size()==BLE_CONFIG_FRAME_MAX && written_frame[4]==BLE_CONFIG_DATA_MAX);
+ assert(memcmp(written_frame.data()+BLE_CONFIG_HEADER_SIZE,max_payload.data(),max_payload.size())==0);
+ assert(ble_config_frame_valid(written_frame.data(),written_frame.size()));
+ write_ok=false;assert(!receiver_config_write(0x7f,nullptr,0));write_ok=true;
+ // 对照发送端实际大端编码和接收端实际解码，包含高位以排除 16 位截断。
+ const uint32_t numbers[]={0,999,1000,9999,10000,65535,0x12345678,UINT32_MAX};
+ uint8_t encoded[4];
+ for(uint32_t number:numbers){ble_config_write_u32(encoded,number);assert(ble_config_read_u32(encoded)==number);}
+ ble_config_write_u32(encoded,0x12345678);
+ const uint8_t expected_encoded[]={0x12,0x34,0x56,0x78};
+ assert(memcmp(encoded,expected_encoded,4)==0);
  state.ble_conn_handle=7;
  uint8_t ip_frame[]={'B','L','E',2,4,192,168,4,2};
  os_mbuf tail={ip_frame+4,5,5,nullptr};os_mbuf head={ip_frame,4,9,&tail};
@@ -169,7 +206,7 @@ int main(){
  write_ok=false;handle_write_cccd();assert(posted_events.empty() && terminated==1 && last_status==RECEIVER_HID_CONNECT_FAILED);
  write_ok=true;handle_write_cccd();assert(posted_events==std::vector<uint8_t>({RECEIVER_EVENT_START_BLE_RECEIVE,RECEIVER_EVENT_WIFI_AP}) && last_status==RECEIVER_HID_CONNECT_SUCCESS);
  posted_events.clear();state.ble_config_cccd_handle=0;handle_write_cccd();assert(posted_events.empty());
- puts("PASS: byte-vector copying, FIFO/full queue, limits/errors, callback enqueue, async parsing, restart, CCCD startup success/failure");
+ puts("PASS: configuration framing/validation, endian conversion, byte-vector copying, FIFO/full queue, limits/errors, async parsing, restart, CCCD startup success/failure");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='receiver-ble-test-') as temp:
@@ -177,6 +214,5 @@ with tempfile.TemporaryDirectory(prefix='receiver-ble-test-') as temp:
  for name,body in headers.items():
   p=t/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(body)
  (t/'test.cpp').write_text(harness)
- subprocess.run(['gcc','-std=c11','-I'+str(t),'-I'+str(b),'-c',str(b/'receiver_config.c'),'-o',str(t/'config.o')],check=True)
- subprocess.run(['g++','-std=c++17','-pthread','-DLOG_LEVEL=0','-I'+str(t),'-I'+str(b),str(t/'test.cpp'),str(b/'safe_thread.cpp'),str(t/'config.o'),'-o',str(t/'test')],check=True)
+ subprocess.run(['g++','-std=c++17','-pthread','-DLOG_LEVEL=0','-I'+str(t),'-I'+str(b),str(t/'test.cpp'),str(b/'safe_thread.cpp'),'-o',str(t/'test')],check=True)
  subprocess.run([str(t/'test')],check=True,timeout=10)

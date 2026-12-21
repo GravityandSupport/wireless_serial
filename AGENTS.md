@@ -88,7 +88,7 @@
 ## BLE 通用配置与发送端 UART 转发
 
 - 通用配置 UUID 尾号 `000006`，Read/Write/Indicate；接收端发现七个特征及 CCCD、
-  写 `02 00` 订阅成功后才就绪。公共协议在 `common/ble_config_protocol.h`。
+  写 `02 00` 订阅成功后才就绪。协议宏统一在 `receive/main/receiver_def.h`；接收端通用配置写入在 `data_relay.cpp` 内直接组帧，声明在 `data_relay.h`。不再提供主动配置读取接口，编解码辅助函数在对应源文件内定义。
 - 帧头 ASCII `BLE` + 功能码 1 字节 + 数据长度 1 字节 + 二进制数据。用户确认 IP、端口非 ASCII；
   `02/04` 为 4 字节网络序 IPv4，`03/04` 为 4 字节大端端口整数，`01` 波特率暂不实现。
 - 发送端 STA 有 IP 且随机四位 UDP 端口 bind 成功后，先 IP 后端口，indication 确认后推进；

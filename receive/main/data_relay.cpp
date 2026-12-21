@@ -24,7 +24,6 @@
 #include "system_state.h"
 #include "receiver_connect.h"
 #include "receiver_send.h"
-#include "receiver_config.h"
 #include "wifi_ap.h"
 #include "esp_wifi.h"
 
@@ -71,6 +70,37 @@ SafeThread ble_receive_thread;
 SafeThread event_thread;
 
 // =====================================================================================
+
+// BLE 端口数据固定为 4 字节大端；先提升为无符号 32 位再移位，避免符号扩展。
+static uint32_t ble_config_read_u32(const uint8_t data[4])
+{
+    return (static_cast<uint32_t>(data[0]) << 24) |
+           (static_cast<uint32_t>(data[1]) << 16) |
+           (static_cast<uint32_t>(data[2]) << 8) | data[3];
+}
+
+extern "C" bool receiver_config_write(uint8_t function, const uint8_t *data, uint8_t length)
+{
+    if (data == nullptr && length != 0) {
+        return false;
+    }
+    // 长度字段只计数据；允许空数据，普通 ATT 写入的 MTU 限制由底层发送接口检查。
+    uint8_t frame[BLE_CONFIG_FRAME_MAX];
+    frame[0] = 'B';
+    frame[1] = 'L';
+    frame[2] = 'E';
+    frame[3] = function;
+    frame[4] = length;
+    if (length != 0) {
+        std::memcpy(frame + BLE_CONFIG_HEADER_SIZE, data, length);
+    }
+    const uint16_t frame_length = BLE_CONFIG_HEADER_SIZE + static_cast<uint16_t>(length);
+    system_state_lock();
+    const uint16_t handle = system_state_get()->ble_config_handle;
+    system_state_unlock();
+    // 等待 BLE 写入结果前释放状态锁，防止回调访问共享状态时相互等待。
+    return receiver_ble_send_data(handle, frame, frame_length);
+}
 
 extern "C" bool data_relay_ble_push(const struct os_mbuf *om)
 {
