@@ -77,7 +77,7 @@ typedef struct {
     uint8_t stop_bits; /* USB CDC 编码：0=1 位、1=1.5 位、2=2 位；默认 0，宏在 receiver_def.h。 */
     uint8_t parity; /* USB CDC 编码：0=无、1=奇、2=偶、3=Mark、4=Space；默认 0。 */
 
-    bool ota_in_progress; /* OTA 准备/接收/写入/校验期间为 true；读写必须持系统状态锁。 */
+    bool ota_in_progress; /* OTA 线程启动后为 true，正常结束或请求中断后清零；读写必须持系统状态锁。 */
 
 } system_state_t;
 

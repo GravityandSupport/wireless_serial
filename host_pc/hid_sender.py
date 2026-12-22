@@ -36,18 +36,20 @@ HID_SUB_WIFI_DEVICE_CONNECTED = 0x02  # 新设备接入 Wi-Fi，数据为 MAC �
 HID_AP_AUTO_CREDENTIALS = 0x00  # 使用设备开机生成的 8 位 SSID 和密码。
 HID_AP_CUSTOM_CREDENTIALS = 0x01  # 使用 ble_ssid / ble_pass 设置的值。
 
-# OTA：HID 控制会话，CDC 发送固件；收到额度前不能发送，不能把 READY 当无限放行。
-HID_FUNC_OTA = 0x2010  # PC→设备控制 OTA；设备→PC 上报状态与额度。
-HID_SUB_OTA_START = 0x01  # PC→设备：无数据，异步准备 OTA 分区。
+# OTA：先等 READY，每包最多 64 字节；单字节回复 00 前进、01 重发本包。
+HID_FUNC_OTA = 0x2010  # 双向 OTA 控制与状态。
+HID_SUB_OTA_START = 0x01  # PC→设备：无数据，启动分区写入线程。
 HID_SUB_OTA_FINISH = 0x02  # PC→设备：4 字节大端固件总长度。
-HID_SUB_OTA_STATUS = 0x03  # 设备→PC：状态 1 字节 + 新增额度 2 字节大端。
-OTA_BUFFER_SIZE = 4096  # 与 receiver_ota.h 对齐，每次 READY 最多授权这么多 CDC 字节。
-OTA_READY = 0x00  # 设备→PC：后两字节为新增 CDC 额度。
-OTA_PAUSED = 0x01  # 设备→PC：正在写入，不授予额度。
-OTA_SUCCESS = 0x02  # 设备→PC：已校验并设置启动分区。
-OTA_FAILED = 0x03  # 设备→PC：本轮失败，必须从头开始。
-OTA_BUSY = 0x04  # 设备→PC：已有会话，拒绝本次开始。
-OTA_STATUS_TIMEOUT = 45.0  # 给首次擦除及设备 30 秒超时/回复留出余量，其他上报不续期。
+HID_SUB_OTA_STATUS = 0x03  # 设备→PC：逐包回复 1 字节；READY/最终状态保留 5 字节。
+HID_SUB_OTA_FAILED = 0x04  # 设备→PC：无数据的 OTA 失败上报，立即停止上传。
+OTA_PACKET_SIZE = 64  # 单轮固件数据上限；末包按实际长度发送，不补零。
+OTA_READY = 0x00  # 分区准备完成，累计长度为零。
+OTA_RECEIVED = 0x00  # 单字节回复：本包成功，可以发送下一包。
+OTA_RETRY = 0x01  # 单字节回复：本包未接收，必须原样重发。
+OTA_SUCCESS = 0x02  # 全部写入且长度和镜像校验通过，已设置启动分区。
+OTA_FAILED = 0x03  # 本轮失败，停止上传。
+OTA_BUSY = 0x04  # 已有会话，拒绝本次开始。
+OTA_STATUS_TIMEOUT = 45.0  # 首次擦除和每轮确认的有界等待，其他上报不续期。
 OTA_SERIAL_WRITE_TIMEOUT = 5.0  # 一次串口写入有界；异常后不重发，避免重复写入未知前缀。
 OTA_DRAIN_TIMEOUT_MS = 1  # Python hidapi 的 read(..., 0) 无超时；清空旧报告必须传正数。
 
@@ -59,9 +61,9 @@ HELP = """命令：
   ble_ap_default 0/1                     0 自动凭据；1 自定义凭据，下次 AP 事件生效
   ble_ssid xxxx                          设置 SSID（UTF-8，1..32 字节）
   ble_pass xxxx                          设置密码（8..58 字节）；不带参数设置为空
-  ota_start                             开始 OTA，等待设备 READY 后按额度发送 CDC
-  ota_finish <固件字节数>                 CDC 文件发送完后提交总长度，设备校验成功后重启
-  ota_write <串口号> <xxx.bin>            自动开始、按额度发送固件并结束校验，路径可加双引号
+  ota_start                             开始 OTA，等待设备 READY 后逐包确认发送 CDC
+  ota_finish <固件字节数>                 CDC 文件发送完后提交总长度，设备校验成功后设置启动分区
+  ota_write <串口号> <xxx.bin>            自动开始、逐包确认发送固件并结束校验，路径可加双引号
   help                                  显示帮助
   quit / exit                           退出
 """
@@ -139,26 +141,32 @@ def handle_received_report(report):
                        if data else "Wi-Fi 接入上报无效：缺少 MAC 数据")
         else:
             message = f"未知 Wi-Fi 子功能：{data.hex(' ')}"
+    elif function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_FAILED:
+        message = "OTA 失败，停止上传" if not data else "OTA 失败上报无效，期望空数据"
     elif function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_STATUS:
-        if len(data) == 3:
-            statuses = {OTA_READY: "允许发送", OTA_PAUSED: "暂停，正在写入",
+        if len(data) == 1:
+            message = {OTA_RECEIVED: "本包接收成功", OTA_RETRY: "请重发当前包"}.get(
+                data[0], "逐包回复状态无效")
+        elif len(data) == 5:
+            statuses = {OTA_READY: "准备完成",
                         OTA_SUCCESS: "OTA 成功，下次重启生效",
-                        OTA_FAILED: "OTA 失败，需从头开始", OTA_BUSY: "拒绝重复开始，原会话继续"}
+                        OTA_FAILED: "OTA 失败", OTA_BUSY: "拒绝重复开始"}
             message = (f"{statuses.get(data[0], '未知 OTA 状态')}；"
-                       f"新增 CDC 额度={int.from_bytes(data[1:], 'big')} 字节")
+                       f"累计接收={int.from_bytes(data[1:], 'big')} 字节")
         else:
-            message = f"OTA 状态无效，期望 3 字节：{data.hex(' ')}"
+            message = f"OTA 状态无效，期望 1 或 5 字节：{data.hex(' ')}"
     else:
         message = f"未知主功能：{data.hex(' ')}"
     # 仅隐藏合法 OTA 状态，不能把 BLE 地址类型 0/1 当作 OTA 状态过滤。
     if not (function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_STATUS
-            and len(data) == 3 and data[0] in (OTA_READY, OTA_PAUSED, OTA_SUCCESS)):
+            and ((len(data) == 1 and data[0] == OTA_RECEIVED)
+                 or (len(data) == 5 and data[0] in (OTA_READY, OTA_SUCCESS)))):
         print(f"{prefix} {message}", flush=True)
     return function_code, sub_function_code, data
 
 
 def wait_ota_status(device, deadline=None):
-    """主线程继续读取 HID；非 OTA 上报正常显示，但不能拿它当作发送额度。"""
+    """等待一份状态，非 OTA 上报不延长本轮截止时间。"""
     if deadline is None:
         deadline = time.monotonic() + OTA_STATUS_TIMEOUT
     while time.monotonic() < deadline:
@@ -166,21 +174,27 @@ def wait_ota_status(device, deadline=None):
         if not report:
             continue
         function, sub, data = handle_received_report(report)
+        if function == HID_FUNC_OTA and sub == HID_SUB_OTA_FAILED:
+            if data:
+                raise RuntimeError("OTA 失败上报数据长度无效，停止上传")
+            raise RuntimeError("设备上报 OTA 失败，停止上传")
         if function != HID_FUNC_OTA or sub != HID_SUB_OTA_STATUS:
             continue
-        if len(data) != 3:
+        if len(data) == 1:
+            if data[0] not in (OTA_RECEIVED, OTA_RETRY):
+                raise RuntimeError("OTA 逐包回复无效，停止上传")
+            return data[0], None
+        if len(data) != 5:
             raise RuntimeError("OTA 状态长度无效，停止上传")
-        status, credit = data[0], int.from_bytes(data[1:], "big")
-        if status == OTA_READY:
-            if not 1 <= credit <= OTA_BUFFER_SIZE:
-                raise RuntimeError(f"设备 OTA 额度无效：{credit}")
-        elif status not in (OTA_PAUSED, OTA_SUCCESS, OTA_FAILED, OTA_BUSY) or credit != 0:
-            raise RuntimeError("OTA 状态或额度无效，停止上传")
+        status, received = data[0], int.from_bytes(data[1:], "big")
+        if status not in (OTA_READY, OTA_SUCCESS, OTA_FAILED, OTA_BUSY):
+            raise RuntimeError("OTA 状态无效，停止上传")
+        if status == OTA_READY and received != 0:
+            raise RuntimeError("OTA 准备状态累计长度必须为零")
         if status in (OTA_FAILED, OTA_BUSY):
-            raise RuntimeError("设备 OTA 失败或忙，停止上传；等待原会话清理后重新开始")
-        if status != OTA_PAUSED:
-            return status, credit
-    raise TimeoutError("等待 OTA 状态超时，停止上传；等待设备清理后重新开始")
+            raise RuntimeError("设备 OTA 失败或忙，停止上传")
+        return status, received
+    raise TimeoutError("等待 OTA 回复超时，停止上传，不重发数据")
 
 
 def ota_write(device, port, image_path):
@@ -195,12 +209,12 @@ def ota_write(device, port, image_path):
             raise RuntimeError("缺少 pyserial，请运行：python -m pip install -r host_pc/requirements.txt") from error
 
         # 先成功打开文件及串口再开始 OTA，避免本地错误让设备进入无数据等待。
-        # CDC 额度由 HID 控制，不启用串口软件/硬件流控，也不使用可能无限等待的 flush。
+        # CDC 逐包确认由 HID 控制，不使用可能无限等待的串口 flush。
         print(f"OTA：正在打开 CDC 串口 {port}...", flush=True)
         with serial.Serial(port=port, baudrate=115200, timeout=0,
                            write_timeout=OTA_SERIAL_WRITE_TIMEOUT,
                            xonxoff=False, rtscts=False, dsrdtr=False) as cdc:
-            # 清理开始前已排队的旧回复，防止把旧 READY 当成本次额度。
+            # 清理开始前已排队的旧回复，防止把旧 READY 当成本次准备完成。
             # 有界排空，持续上报时拒绝开始；此时尚未发 START，不会丢弃本次回复。
             # 注意此 Python 绑定的 timeout_ms=0 会调用阻塞 hid_read，并非底层
             # hid_read_timeout(..., 0) 的非阻塞语义；否则 PC 等回复、设备等 START。
@@ -215,35 +229,39 @@ def ota_write(device, port, image_path):
             print(f"OTA 开始：{image_path}，{image_size} 字节，CDC={port}", flush=True)
             send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_START)
             print("OTA：开始命令已提交，等待设备 READY...", flush=True)
+            status, received = wait_ota_status(device)
+            if status != OTA_READY or received != 0:
+                raise RuntimeError("开始后未收到准备完成状态，停止上传")
             sent = 0
             while sent < image_size:
-                status, credit = wait_ota_status(device)
-                if status != OTA_READY:
-                    raise RuntimeError("固件尚未发送完却收到 OTA 成功状态")
-                chunk_size = min(credit, image_size - sent)
+                chunk_size = min(OTA_PACKET_SIZE, image_size - sent)
                 chunk = image.read(chunk_size)
                 if len(chunk) != chunk_size:
                     raise OSError("上传期间固件文件变短，停止上传")
-                offset = 0
-                # 只续写明确未提交的后缀；超时异常可能已有未知前缀入队，不能自动重发。
-                while offset < len(chunk):
-                    written = cdc.write(chunk[offset:])
-                    if not isinstance(written, int) or not 0 < written <= len(chunk) - offset:
-                        raise OSError("CDC 写入无进展或返回长度无效，停止上传")
-                    offset += written
-                    sent += written
-                print(f"\033[1GOTA 已提交：{sent}/{image_size} 字节（{sent * 100 // image_size}%）", flush=True, end="")
+                deadline = time.monotonic() + OTA_STATUS_TIMEOUT
+                while True:
+                    # 一次 write 对应一包；短写或异常可能已有前缀到达，不能自动续写或重发。
+                    written = cdc.write(chunk)
+                    if not isinstance(written, int) or written != len(chunk):
+                        raise OSError("CDC 写入不完整，停止上传")
+                    status, received = wait_ota_status(device, deadline)
+                    if received is not None:
+                        raise RuntimeError("等待本包确认时收到其他 OTA 状态，停止上传")
+                    if status == OTA_RECEIVED:
+                        break
+                    # 只有明确的 01 才重发同一包；重发不读取下一段、不增加进度、不延长期限。
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("OTA 当前包重发等待超时")
+                sent += len(chunk)
+                print(f"\rOTA 已确认：{sent}/{image_size} 字节（{sent * 100 // image_size}%）",
+                      flush=True, end="")
 
-            # 不等下一次 READY，直接封口尾窗；固件允许 HID 结束先于 CDC 尾部到达。
+            # 最后一包也确认完毕后才能结束，不依赖 HID 与 CDC 的端点到达顺序。
             send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_FINISH, image_size.to_bytes(4, "big"))
-            deadline = time.monotonic() + OTA_STATUS_TIMEOUT
-            while time.monotonic() < deadline:
-                status, _ = wait_ota_status(device, deadline)
-                if status == OTA_SUCCESS:
-                    print("OTA 上传成功，设备即将自动重启并运行新固件。", flush=True)
-                    return
-                # 整窗结尾可能留下先前授予的 READY，文件已发完，不再消费该额度。
-            raise TimeoutError("等待 OTA 校验结果超时")
+            status, received = wait_ota_status(device)
+            if status != OTA_SUCCESS or received != image_size:
+                raise RuntimeError("OTA 完成状态或总长度不匹配")
+            print("\nOTA 上传成功，设备下次重启运行新固件。", flush=True)
 
 
 def parse_address(text):

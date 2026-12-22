@@ -160,10 +160,19 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             closed_ = true;
+            while (!queue_.empty()) queue_.pop();
         }
 
         not_empty_cond_.notify_all();
         not_full_cond_.notify_all();
+    }
+
+    // 生产者和消费者全部退出后，清空残留数据并重新开放静态队列。
+    bool open() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        while (!queue_.empty()) queue_.pop();
+        closed_ = false;
+        return true;
     }
 
     bool is_closed() const {

@@ -8,8 +8,8 @@
 #include "tusb_cdc_acm.h"
 #include "receiver_def.h"
 #include "system_state.h"
-#include "receiver_ota.h"
 #include "data_relay.h"
+#include "ota.h"
 
 static const char *TAG = "receiver_usb";
 #define HID_RECEIVE_DATA_COUNT 6
@@ -87,63 +87,6 @@ static void hid_receive_task(void *arg)
             }
 
             switch (function_code) {
-            case RECEIVER_HID_FUNC_BLE:
-                switch (sub_function_code) {
-                case RECEIVER_HID_SUB_BLE_SCAN: { /* PC 请求启动一次蓝牙扫描。 */
-                    uint8_t status = RECEIVER_HID_SCAN_FAILED;
-                    if (data_length != 0) {
-                        ESP_LOGW(TAG, "BLE scan command must have no payload");
-                    } else {
-                        system_state_lock();
-                        system_state_t *state = system_state_get();
-                        if (state->scan_running) {
-                            status = RECEIVER_HID_SCAN_BUSY;
-                        } else if (state->ble_host_ready) {
-                            status = RECEIVER_HID_SCAN_STARTED;
-                        }
-                        system_state_unlock();
-                        if (status == RECEIVER_HID_SCAN_STARTED) {
-                            bool posted = data_relay_event_push(RECEIVER_EVENT_SCAN_BLE);
-                            if (posted) {
-                                /* 最终启动结果由扫描模块异步回复，此处不提前报告成功。 */
-                                break;
-                            }
-                            status = RECEIVER_HID_SCAN_FAILED;
-                            ESP_LOGW(TAG, "Failed to enqueue scan event");
-                        }
-                    }
-                    bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
-                                                        RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
-                    if (!sent) {
-                        ESP_LOGW(TAG, "Scan rejection reply failed");
-                    }
-                    break;
-                }
-                case RECEIVER_HID_SUB_BLE_CONNECT: { /* PC 下发待连接的 BLE 地址。 */
-                    if (data_length != 7) {
-                        ESP_LOGW(TAG, "BLE connection command requires 7 address bytes; received=%u",
-                                 (unsigned)data_length);
-                        break;
-                    }
-                    /* 首字节为地址类型，后六字节保持传入顺序；写完并解锁后再投递事件。 */
-                    system_state_lock();
-                    system_state_t *state = system_state_get();
-                    state->await_ble_mac.type = data[0];
-                    memcpy(state->await_ble_mac.val, data + 1, sizeof(state->await_ble_mac.val));
-                    system_state_unlock();
-                    if (!data_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
-                        ESP_LOGW(TAG, "Failed to enqueue BLE connection event");
-                    }
-                    ESP_LOGI(TAG, "HID command: connect BLE; address bytes=%u", (unsigned)data_length);
-                    ESP_LOG_BUFFER_HEXDUMP(TAG, data, data_length, ESP_LOG_INFO);
-                    break;
-                }
-                default:
-                    ESP_LOGW(TAG, "Unknown HID sub-function; function=0x%04X sub=0x%02X",
-                             (unsigned)function_code, (unsigned)sub_function_code);
-                    break;
-                }
-                break;
             case RECEIVER_HID_FUNC_WIFI:
                 switch (sub_function_code) {
                 case RECEIVER_HID_SUB_WIFI_AP_DEFAULT: {
@@ -189,39 +132,6 @@ static void hid_receive_task(void *arg)
                 }
                 default:
                     ESP_LOGW(TAG, "Unknown AP configuration sub-function: 0x%02X", (unsigned)sub_function_code);
-                    break;
-                }
-                break;
-            case RECEIVER_HID_FUNC_OTA:
-                ESP_LOGI(TAG, "OTA HID dispatch: sub=0x%02X payload_length=%u",
-                         sub_function_code, (unsigned)data_length);
-                switch (sub_function_code) {
-                case RECEIVER_HID_SUB_OTA_START: {
-                    esp_err_t rc = data_length == 0 ? receiver_ota_start() : ESP_ERR_INVALID_ARG;
-                    ESP_LOGI(TAG, "OTA START dispatch returned: %s", esp_err_to_name(rc));
-                    if (rc != ESP_OK) {
-                        uint8_t reply[] = {rc == ESP_ERR_INVALID_STATE ? RECEIVER_HID_OTA_BUSY :
-                                           RECEIVER_HID_OTA_FAILED, 0, 0};
-                        bool reply_sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
-                                              RECEIVER_HID_SUB_OTA_STATUS, reply, sizeof(reply));
-                        ESP_LOGW(TAG, "OTA START rejection reply submitted=%u", (unsigned)reply_sent);
-                    }
-                    break;
-                }
-                case RECEIVER_HID_SUB_OTA_FINISH:
-                    if (data_length != 4) {
-                        ESP_LOGW(TAG, "OTA finish requires 4-byte image size");
-                        break;
-                    }
-                    /* 按字节解码，避免未对齐访问及 CPU 字节序影响。 */
-                    if (receiver_ota_finish(((uint32_t)data[0] << 24) |
-                                            ((uint32_t)data[1] << 16) |
-                                            ((uint32_t)data[2] << 8) | data[3]) != ESP_OK) {
-                        ESP_LOGW(TAG, "OTA finish rejected");
-                    }
-                    break;
-                default:
-                    ESP_LOGW(TAG, "Unknown OTA command: 0x%02X", sub_function_code);
                     break;
                 }
                 break;
@@ -294,6 +204,12 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     data_relay_hid_push(buffer, bufsize);
 }
 
+bool receiver_usb_ota_pack_status_report(uint8_t status)
+{
+    return receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_STATUS,
+                                 &status, sizeof(status));
+}
+
 static void cdc_rx(int itf, cdcacm_event_t *event)
 {
     (void)event;
@@ -301,15 +217,15 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
     size_t size;
     /* 回调只复制并唤醒任务，不能在 TinyUSB 任务里擦除/写入 Flash 或等待流控。 */
     while (tinyusb_cdcacm_read(itf, buffer, sizeof(buffer), &size) == ESP_OK && size > 0) {
-        system_state_lock();
-        bool ota = system_state_get()->ota_in_progress;
-        system_state_unlock();
-        if (ota) {
-            receiver_ota_receive(buffer, size);
-            continue;
+        // 根据 OTA 两个线程的运行状态分流，不获取系统状态锁。
+        if (ota_is_active()) {
+            if (!ota_push(buffer, size)) {
+                receiver_usb_ota_pack_status_report(RECEIVER_HID_OTA_RETRY); //发送重发请求。
+                ESP_LOGW(TAG, "OTA CDC 接收队列不可用");
+            }
+        } else {
+            data_relay_cdc_push(buffer, size);
         }
-
-        data_relay_cdc_push(buffer, size);
     }
 }
 
@@ -388,10 +304,6 @@ static void on_line_coding_changed(int itf, cdcacm_event_t *event)
 
 esp_err_t receiver_usb_init(void)
 {
-    esp_err_t ota_rc = receiver_ota_init();
-    if (ota_rc != ESP_OK) {
-        return ota_rc;
-    }
     /* 必须在安装 USB 驱动前创建任务，确保首个 OUT 报告也能被通知处理。 */
     if (hid_receive_task_handle != NULL) {
         return ESP_ERR_INVALID_STATE;

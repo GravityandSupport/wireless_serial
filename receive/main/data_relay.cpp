@@ -275,6 +275,19 @@ static void hid_receive_task(void)
                 break;
             }
             break;
+        case RECEIVER_HID_FUNC_OTA:
+            // 本阶段只识别 OTA 功能码，开始/结束调用及 READY/最终结果回复由后续接入。
+            switch (sub_function_code) {
+            case RECEIVER_HID_SUB_OTA_START:
+                break;
+            case RECEIVER_HID_SUB_OTA_FINISH:
+                break;
+            case RECEIVER_HID_SUB_OTA_STATUS:
+                break;
+            default:
+                break;
+            }
+            break;
         default:
             break;
         }

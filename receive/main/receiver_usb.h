@@ -26,17 +26,20 @@
 
 /* 主功能码：HID 控制 OTA 会话及流控，固件原始字节由 PC→设备 CDC 传输。 */
 #define RECEIVER_HID_FUNC_OTA 0x2010
-/* PC→设备：开始 OTA，无数据；设备准备好后通过 STATUS 授予 CDC 发送额度。 */
+/* PC→设备：开始 OTA，无数据；写入线程准备完成后回复 READY。 */
 #define RECEIVER_HID_SUB_OTA_START 0x01
-/* PC→设备：结束 OTA，4 字节大端固件总长度，不含任何 HID/CDC 封装。 */
+/* PC→设备：结束 OTA，4 字节大端固件总长度；等最后一包确认后发送。 */
 #define RECEIVER_HID_SUB_OTA_FINISH 0x02
-/* 设备→PC：3 字节，状态 1 字节 + 本次新增 CDC 额度 2 字节（大端）。 */
+/* 设备→PC：逐包回复为 1 字节，00 接收成功、01 重发当前包；READY/最终状态保留 5 字节格式。 */
 #define RECEIVER_HID_SUB_OTA_STATUS 0x03
-#define RECEIVER_HID_OTA_READY 0x00   /* 设备→PC：可以发送，后两字节为本次新增额度。 */
-#define RECEIVER_HID_OTA_PAUSED 0x01  /* 设备→PC：正在写入，额度为零，PC 等待下一次 READY。 */
-#define RECEIVER_HID_OTA_SUCCESS 0x02 /* 设备→PC：校验通过并设置下次启动分区，额度为零，不自动重启。 */
-#define RECEIVER_HID_OTA_FAILED 0x03  /* 设备→PC：本轮失败，额度为零，需重新开始并从文件头发送。 */
-#define RECEIVER_HID_OTA_BUSY 0x04    /* 设备→PC：已有 OTA，拒绝重复开始；不改变原会话及额度。 */
+/* 设备→PC：OTA 失败主动上报，无数据；主机必须停止上传，不能当作单包重发。 */
+#define RECEIVER_HID_SUB_OTA_FAILED 0x04
+#define RECEIVER_HID_OTA_READY 0x00    /* 准备完成，累计长度为零，主机可发送首包。 */
+#define RECEIVER_HID_OTA_RECEIVED 0x00 /* 1 字节逐包回复：已进入写入队列，可发送下一包。 */
+#define RECEIVER_HID_OTA_RETRY 0x01    /* 1 字节逐包回复：本包未接收，PC 必须原样重发。 */
+#define RECEIVER_HID_OTA_SUCCESS 0x02  /* 总长度和镜像校验通过，已设置下次启动分区。 */
+#define RECEIVER_HID_OTA_FAILED 0x03   /* 会话失败，主机停止发送，不自动重发。 */
+#define RECEIVER_HID_OTA_BUSY 0x04     /* 已有会话，拒绝重复开始。 */
 
 #define RECEIVER_HID_AP_AUTO_CREDENTIALS 0x00   /* 设备开机随机生成 SSID 和密码，各 8 字符。 */
 #define RECEIVER_HID_AP_CUSTOM_CREDENTIALS 0x01 /* 使用主机配置的自定义 SSID 和密码。 */
@@ -62,6 +65,9 @@
  */
 bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length);
+
+/* 逐包回复：status 为 00 接收成功、01 重发；只提交一次报告，端点忙时返回 false。 */
+bool receiver_usb_ota_pack_status_report(uint8_t status);
 
 /* Call once at boot. Native USB: GPIO19 D-, GPIO20 D+.
  * Creates the HID receive task before enabling USB. OUT reports are buffered

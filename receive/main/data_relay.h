@@ -45,7 +45,7 @@ bool data_relay_cdc_push(uint8_t *data, size_t length);
 bool data_relay_udp_push(const uint8_t *data, size_t length);
 
 // 普通任务串行调用；IP 为点分 IPv4，端口为主机序，本地 IP 可用 0.0.0.0。
-// 重新初始化会等待旧 UDP 收发线程退出，再重建 socket；成功返回 true。
+// 重新初始化会等待旧 UDP 接收及 CDC 收发线程退出，再重建 socket 并启动，成功返回 true。
 bool data_relay_udp_init(const char *receive_ip, uint16_t receive_port,
                          const char *send_ip, uint16_t send_port);
 

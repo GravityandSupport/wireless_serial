@@ -6,7 +6,7 @@ set(srcs "main.c"
         "receiver_send.cpp"
         "receiver_events.cpp"
         "receiver_usb.c" 
-        "receiver_ota.c" 
+        "ota.cpp"
         "safe_thread.cpp" 
         "data_relay.cpp"
         )
