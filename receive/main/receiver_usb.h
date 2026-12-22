@@ -26,14 +26,16 @@
 
 /* 主功能码：HID 控制 OTA 会话及流控，固件原始字节由 PC→设备 CDC 传输。 */
 #define RECEIVER_HID_FUNC_OTA 0x2010
-/* PC→设备：开始 OTA，无数据；写入线程准备完成后回复 READY。 */
+/* PC→设备：开始 OTA，无数据；设备→PC：准备完成，同样无数据。 */
 #define RECEIVER_HID_SUB_OTA_START 0x01
 /* PC→设备：结束 OTA，4 字节大端固件总长度；等最后一包确认后发送。 */
 #define RECEIVER_HID_SUB_OTA_FINISH 0x02
-/* 设备→PC：逐包回复为 1 字节，00 接收成功、01 重发当前包；READY/最终状态保留 5 字节格式。 */
+/* 设备→PC：逐包回复 1 字节，00 接收成功、01 重发当前包。 */
 #define RECEIVER_HID_SUB_OTA_STATUS 0x03
 /* 设备→PC：OTA 失败主动上报，无数据；主机必须停止上传，不能当作单包重发。 */
 #define RECEIVER_HID_SUB_OTA_FAILED 0x04
+/* 设备→PC：OTA 校验完成并设置启动分区，无数据。 */
+#define RECEIVER_HID_SUB_OTA_COMPLETE 0x05
 #define RECEIVER_HID_OTA_READY 0x00    /* 准备完成，累计长度为零，主机可发送首包。 */
 #define RECEIVER_HID_OTA_RECEIVED 0x00 /* 1 字节逐包回复：已进入写入队列，可发送下一包。 */
 #define RECEIVER_HID_OTA_RETRY 0x01    /* 1 字节逐包回复：本包未接收，PC 必须原样重发。 */

@@ -14,6 +14,7 @@
 
 #include "ThreadSafeBoundedQueue.h"
 #include "safe_thread.h"
+#include "ota.h"
 
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
@@ -276,14 +277,34 @@ static void hid_receive_task(void)
             }
             break;
         case RECEIVER_HID_FUNC_OTA:
-            // 本阶段只识别 OTA 功能码，开始/结束调用及 READY/最终结果回复由后续接入。
             switch (sub_function_code) {
-            case RECEIVER_HID_SUB_OTA_START:
+            case RECEIVER_HID_SUB_OTA_START: {
+                const esp_err_t result = data_length == 0 ? ota_start() : ESP_ERR_INVALID_ARG;
+                if (result == ESP_OK) {
+                    // 结束接口按系统标志检查会话，准备回复前先发布 OTA 状态。
+                    system_state_lock();
+                    system_state_get()->ota_in_progress = true;
+                    system_state_unlock();
+                }
+                receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
+                    result == ESP_OK ? RECEIVER_HID_SUB_OTA_START : RECEIVER_HID_SUB_OTA_FAILED,
+                    nullptr, 0);
                 break;
-            case RECEIVER_HID_SUB_OTA_FINISH:
+            }
+            case RECEIVER_HID_SUB_OTA_FINISH: {
+                esp_err_t result = ESP_ERR_INVALID_ARG;
+                if (data_length == 4) {
+                    // 固件总长度为四字节大端，不依赖 CPU 字节序或数据对齐。
+                    const uint32_t image_size = (static_cast<uint32_t>(payload[0]) << 24) |
+                        (static_cast<uint32_t>(payload[1]) << 16) |
+                        (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
+                    result = ota_finish(image_size);
+                }
+                receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
+                    result == ESP_OK ? RECEIVER_HID_SUB_OTA_COMPLETE : RECEIVER_HID_SUB_OTA_FAILED,
+                    nullptr, 0);
                 break;
-            case RECEIVER_HID_SUB_OTA_STATUS:
-                break;
+            }
             default:
                 break;
             }

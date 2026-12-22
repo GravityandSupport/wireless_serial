@@ -46,6 +46,29 @@ class HidProtocolTests(unittest.TestCase):
                 hid.HID_FUNC_OTA, hid.HID_SUB_OTA_STATUS, bytes((value,)))[1:]
             self.assertEqual(hid.wait_ota_status(self.device), (value, None))
 
+    def test_ota_ready_complete_wire_and_parser(self):
+        cases = ((hid.HID_SUB_OTA_START, "aa 55 20 10 01 00", (hid.OTA_READY, 0)),
+                 (hid.HID_SUB_OTA_COMPLETE, "aa 55 20 10 05 00", (hid.OTA_SUCCESS, None)))
+        for sub, wire, expected in cases:
+            with self.subTest(sub=sub):
+                report = hid.build_report(hid.HID_FUNC_OTA, sub)
+                self.assertEqual(report, b"\x00" + bytes.fromhex(wire).ljust(64, b"\x00"))
+                self.device.read.return_value = report[1:]
+                self.assertEqual(hid.wait_ota_status(self.device), expected)
+
+    def test_ota_ready_complete_reject_payload(self):
+        for sub in (hid.HID_SUB_OTA_START, hid.HID_SUB_OTA_COMPLETE):
+            with self.subTest(sub=sub):
+                self.device.read.return_value = hid.build_report(hid.HID_FUNC_OTA, sub, b"x")[1:]
+                with self.assertRaisesRegex(RuntimeError, "数据长度无效"):
+                    hid.wait_ota_status(self.device)
+
+    def test_ota_complete_cannot_confirm_unfinished_packet(self):
+        with self.assertRaises(RuntimeError):
+            self.run_upload(b"x" * 128, ["ready_new", "complete_new"])
+        self.last_cdc.write.assert_called_once()
+        self.assertEqual(self.device.write.call_count, 1)
+
     def test_ota_failed_report_wire_and_parser(self):
         report = hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_FAILED)
         self.assertEqual(report, b"\x00" + bytes.fromhex("aa 55 20 10 04 00").ljust(64, b"\x00"))
@@ -102,6 +125,11 @@ class HidProtocolTests(unittest.TestCase):
             status = next(replies)
             if status == "timeout":
                 raise TimeoutError("模拟确认丢失")
+            if status in ("ready_new", "complete_new"):
+                sub = hid.HID_SUB_OTA_START if status == "ready_new" else hid.HID_SUB_OTA_COMPLETE
+                if status == "ready_new":
+                    may_send = True
+                return hid.build_report(hid.HID_FUNC_OTA, sub)[1:]
             if status in ("failed", "bad_failed"):
                 data = b"" if status == "failed" else b"\x00"
                 return hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_FAILED, data)[1:]
@@ -162,8 +190,7 @@ class HidProtocolTests(unittest.TestCase):
 
     def success_statuses(self, size):
         count = (size + hid.OTA_PACKET_SIZE - 1) // hid.OTA_PACKET_SIZE
-        return ([(hid.OTA_READY, 0)] + [(hid.OTA_RECEIVED, None)] * count +
-                [(hid.OTA_SUCCESS, size)])
+        return (["ready_new"] + [(hid.OTA_RECEIVED, None)] * count + ["complete_new"])
 
     def test_ota_ack_and_retry_wire_bytes(self):
         for status, frame in ((hid.OTA_RECEIVED, "aa 55 20 10 03 01 00"),

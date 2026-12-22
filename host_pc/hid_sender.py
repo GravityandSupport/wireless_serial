@@ -38,10 +38,11 @@ HID_AP_CUSTOM_CREDENTIALS = 0x01  # 使用 ble_ssid / ble_pass 设置的值。
 
 # OTA：先等 READY，每包最多 64 字节；单字节回复 00 前进、01 重发本包。
 HID_FUNC_OTA = 0x2010  # 双向 OTA 控制与状态。
-HID_SUB_OTA_START = 0x01  # PC→设备：无数据，启动分区写入线程。
+HID_SUB_OTA_START = 0x01  # PC→设备：无数据开始；设备→PC：无数据表示准备完成。
 HID_SUB_OTA_FINISH = 0x02  # PC→设备：4 字节大端固件总长度。
-HID_SUB_OTA_STATUS = 0x03  # 设备→PC：逐包回复 1 字节；READY/最终状态保留 5 字节。
+HID_SUB_OTA_STATUS = 0x03  # 设备→PC：逐包回复 1 字节。
 HID_SUB_OTA_FAILED = 0x04  # 设备→PC：无数据的 OTA 失败上报，立即停止上传。
+HID_SUB_OTA_COMPLETE = 0x05  # 设备→PC：无数据表示 OTA 校验和启动分区设置完成。
 OTA_PACKET_SIZE = 64  # 单轮固件数据上限；末包按实际长度发送，不补零。
 OTA_READY = 0x00  # 分区准备完成，累计长度为零。
 OTA_RECEIVED = 0x00  # 单字节回复：本包成功，可以发送下一包。
@@ -141,6 +142,10 @@ def handle_received_report(report):
                        if data else "Wi-Fi 接入上报无效：缺少 MAC 数据")
         else:
             message = f"未知 Wi-Fi 子功能：{data.hex(' ')}"
+    elif function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_START:
+        message = "OTA 准备完成" if not data else "OTA 准备回复无效，期望空数据"
+    elif function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_COMPLETE:
+        message = "OTA 完成" if not data else "OTA 完成回复无效，期望空数据"
     elif function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_FAILED:
         message = "OTA 失败，停止上传" if not data else "OTA 失败上报无效，期望空数据"
     elif function_code == HID_FUNC_OTA and sub_function_code == HID_SUB_OTA_STATUS:
@@ -174,6 +179,10 @@ def wait_ota_status(device, deadline=None):
         if not report:
             continue
         function, sub, data = handle_received_report(report)
+        if function == HID_FUNC_OTA and sub in (HID_SUB_OTA_START, HID_SUB_OTA_COMPLETE):
+            if data:
+                raise RuntimeError("OTA 准备或完成回复数据长度无效，停止上传")
+            return (OTA_READY, 0) if sub == HID_SUB_OTA_START else (OTA_SUCCESS, None)
         if function == HID_FUNC_OTA and sub == HID_SUB_OTA_FAILED:
             if data:
                 raise RuntimeError("OTA 失败上报数据长度无效，停止上传")
@@ -249,6 +258,8 @@ def ota_write(device, port, image_path):
                         raise RuntimeError("等待本包确认时收到其他 OTA 状态，停止上传")
                     if status == OTA_RECEIVED:
                         break
+                    if status != OTA_RETRY:
+                        raise RuntimeError("等待本包确认时收到其他 OTA 状态，停止上传")
                     # 只有明确的 01 才重发同一包；重发不读取下一段、不增加进度、不延长期限。
                     if time.monotonic() >= deadline:
                         raise TimeoutError("OTA 当前包重发等待超时")
@@ -259,7 +270,7 @@ def ota_write(device, port, image_path):
             # 最后一包也确认完毕后才能结束，不依赖 HID 与 CDC 的端点到达顺序。
             send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_FINISH, image_size.to_bytes(4, "big"))
             status, received = wait_ota_status(device)
-            if status != OTA_SUCCESS or received != image_size:
+            if status != OTA_SUCCESS or received not in (None, image_size):
                 raise RuntimeError("OTA 完成状态或总长度不匹配")
             print("\nOTA 上传成功，设备下次重启运行新固件。", flush=True)
 
