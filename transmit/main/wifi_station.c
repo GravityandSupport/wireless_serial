@@ -18,11 +18,11 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 
-ESP_EVENT_DEFINE_BASE(RECEIVER_WIFI_EVENT);
-enum { RECEIVER_WIFI_APPLY_CREDENTIALS };
+ESP_EVENT_DEFINE_BASE(TRANSMIT_WIFI_EVENT);
+enum { TRANSMIT_WIFI_APPLY_CREDENTIALS };
 static const char *TAG = "wifi_station";
-static char s_ssid[RECEIVER_WIFI_SSID_MAX_LEN + 1];
-static char s_password[RECEIVER_WIFI_PASSWORD_MAX_LEN + 1];
+static char s_ssid[TRANSMIT_WIFI_SSID_MAX_LEN + 1];
+static char s_password[TRANSMIT_WIFI_PASSWORD_MAX_LEN + 1];
 static bool s_ssid_received;
 static bool s_password_received;
 static bool s_ssid_updated;
@@ -32,8 +32,8 @@ static bool s_initialized;
 static bool s_started;
 static bool s_accept_events;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
-static receiver_wifi_status_t s_status = {
-    .state = RECEIVER_WIFI_WAITING_CREDENTIALS,
+static transmit_wifi_status_t s_status = {
+    .state = TRANSMIT_WIFI_WAITING_CREDENTIALS,
 };
 
 static void clear_ip_locked(void)
@@ -47,7 +47,7 @@ static void clear_ip_locked(void)
 static void set_failure(esp_err_t error)
 {
     portENTER_CRITICAL(&s_lock);
-    s_status.state = RECEIVER_WIFI_FAILED;
+    s_status.state = TRANSMIT_WIFI_FAILED;
     s_status.connected = false;
     s_status.last_error = error;
     clear_ip_locked();
@@ -60,7 +60,7 @@ static esp_err_t set_credential(const char *value, bool is_ssid)
     if (value == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    size_t max_len = is_ssid ? RECEIVER_WIFI_SSID_MAX_LEN : RECEIVER_WIFI_PASSWORD_MAX_LEN;
+    size_t max_len = is_ssid ? TRANSMIT_WIFI_SSID_MAX_LEN : TRANSMIT_WIFI_PASSWORD_MAX_LEN;
     size_t len = strnlen(value, max_len + 1);
     if (len > max_len || (is_ssid && len == 0)) {
         return ESP_ERR_INVALID_ARG;
@@ -88,16 +88,16 @@ static esp_err_t set_credential(const char *value, bool is_ssid)
     bool ready = s_initialized && s_ssid_updated && s_password_updated;
     portEXIT_CRITICAL(&s_lock);
     /* 非阻塞投递，避免 BLE 主机任务等待 Wi-Fi 操作。队列满时允许调用者重试。 */
-    return ready ? esp_event_post(RECEIVER_WIFI_EVENT, RECEIVER_WIFI_APPLY_CREDENTIALS,
+    return ready ? esp_event_post(TRANSMIT_WIFI_EVENT, TRANSMIT_WIFI_APPLY_CREDENTIALS,
                                   NULL, 0, 0) : ESP_OK;
 }
 
-esp_err_t receiver_wifi_set_ssid(const char *ssid)
+esp_err_t transmit_wifi_set_ssid(const char *ssid)
 {
     return set_credential(ssid, true);
 }
 
-esp_err_t receiver_wifi_set_password(const char *password)
+esp_err_t transmit_wifi_set_password(const char *password)
 {
     return set_credential(password, false);
 }
@@ -120,17 +120,17 @@ static esp_err_t get_credential(char *buffer, size_t size, bool is_ssid)
     return result;
 }
 
-esp_err_t receiver_wifi_get_ssid(char *buffer, size_t size)
+esp_err_t transmit_wifi_get_ssid(char *buffer, size_t size)
 {
     return get_credential(buffer, size, true);
 }
 
-esp_err_t receiver_wifi_get_password(char *buffer, size_t size)
+esp_err_t transmit_wifi_get_password(char *buffer, size_t size)
 {
     return get_credential(buffer, size, false);
 }
 
-esp_err_t receiver_wifi_get_status(receiver_wifi_status_t *status)
+esp_err_t transmit_wifi_get_status(transmit_wifi_status_t *status)
 {
     if (status == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -156,7 +156,7 @@ static void apply_credentials(void)
     config.sta.threshold.authmode = s_password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     s_ssid_updated = false;
     s_password_updated = false;
-    s_status.state = RECEIVER_WIFI_CONNECTING;
+    s_status.state = TRANSMIT_WIFI_CONNECTING;
     s_status.connected = false;
     s_status.retry_count = 0;
     s_status.disconnect_reason = 0;
@@ -189,7 +189,7 @@ static void apply_credentials(void)
 static void wifi_event_handler(void *arg, esp_event_base_t base,
                                int32_t id, void *data)
 {
-    if (base == RECEIVER_WIFI_EVENT) {
+    if (base == TRANSMIT_WIFI_EVENT) {
         apply_credentials();
         return;
     }
@@ -207,7 +207,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         portENTER_CRITICAL(&s_lock);
         s_status.connected = true;
-        s_status.state = RECEIVER_WIFI_CONNECTED;
+        s_status.state = TRANSMIT_WIFI_CONNECTED;
         portEXIT_CRITICAL(&s_lock);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *event = data;
@@ -215,13 +215,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         s_status.connected = false;
         clear_ip_locked();
         s_status.disconnect_reason = event->reason;
-        s_status.state = RECEIVER_WIFI_DISCONNECTED;
+        s_status.state = TRANSMIT_WIFI_DISCONNECTED;
         bool retry = s_status.retry_count < CONFIG_RECEIVE_WIFI_MAXIMUM_RETRY;
         if (retry) {
             ++s_status.retry_count;
-            s_status.state = RECEIVER_WIFI_CONNECTING;
+            s_status.state = TRANSMIT_WIFI_CONNECTING;
         } else {
-            s_status.state = RECEIVER_WIFI_FAILED;
+            s_status.state = TRANSMIT_WIFI_FAILED;
             s_status.last_error = ESP_FAIL;
         }
         int count = s_status.retry_count;
@@ -242,7 +242,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         s_status.ip = event->ip_info.ip;
         s_status.netmask = event->ip_info.netmask;
         s_status.gateway = event->ip_info.gw;
-        s_status.state = RECEIVER_WIFI_GOT_IP;
+        s_status.state = TRANSMIT_WIFI_GOT_IP;
         s_status.retry_count = 0;
         s_status.last_error = ESP_OK;
         portEXIT_CRITICAL(&s_lock);
@@ -251,13 +251,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         portENTER_CRITICAL(&s_lock);
         clear_ip_locked();
         if (s_status.connected) {
-            s_status.state = RECEIVER_WIFI_CONNECTED;
+            s_status.state = TRANSMIT_WIFI_CONNECTED;
         }
         portEXIT_CRITICAL(&s_lock);
     }
 }
 
-void receiver_wifi_start(void)
+void transmit_wifi_start(void)
 {
     portENTER_CRITICAL(&s_lock);
     bool initialized = s_initialized;
@@ -275,7 +275,7 @@ void receiver_wifi_start(void)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifi_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(RECEIVER_WIFI_EVENT, RECEIVER_WIFI_APPLY_CREDENTIALS,
+    ESP_ERROR_CHECK(esp_event_handler_register(TRANSMIT_WIFI_EVENT, TRANSMIT_WIFI_APPLY_CREDENTIALS,
                                               wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     portENTER_CRITICAL(&s_lock);
@@ -283,7 +283,7 @@ void receiver_wifi_start(void)
     bool ready = s_ssid_received && s_password_received;
     portEXIT_CRITICAL(&s_lock);
     if (ready) {
-        ESP_ERROR_CHECK(esp_event_post(RECEIVER_WIFI_EVENT, RECEIVER_WIFI_APPLY_CREDENTIALS,
+        ESP_ERROR_CHECK(esp_event_post(TRANSMIT_WIFI_EVENT, TRANSMIT_WIFI_APPLY_CREDENTIALS,
                                       NULL, 0, portMAX_DELAY));
     }
     ESP_LOGI(TAG, "Wi-Fi initialized; waiting for both SSID and password");

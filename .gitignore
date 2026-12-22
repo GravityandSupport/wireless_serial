@@ -92,3 +92,6 @@ receive/managed_components/*
 
 # 公共 OTA 主机回归测试入口。
 !/tests/run_ota_test.py
+
+# 发送端重构的真实队列、线程与 UDP 主机回归入口。
+!/tests/run_transmit_relay_test.py

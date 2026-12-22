@@ -1,23 +1,6 @@
 #pragma once
 
-// BLE 通用配置：ASCII 帧头 BLE + 1 字节功能码 + 1 字节数据长度 + 二进制数据。
-// 两端共用这些定义；数据长度不含帧头，一个 ATT 值恰好对应一帧，不补零。
-#define BLE_CONFIG_HEADER_SIZE 5 // 配置收发：固定头部长度，依次为 BLE、功能码和数据长度。
-#define BLE_CONFIG_DATA_MAX 255 // 配置收发：1 字节长度字段允许的最大数据字节数。
-#define BLE_CONFIG_FRAME_MAX (BLE_CONFIG_HEADER_SIZE + BLE_CONFIG_DATA_MAX) // 配置收发：完整 ATT 配置帧最多 260 字节。
-#define BLE_CONFIG_UUID_INIT BLE_UUID128_INIT(0x06, 0, 0, 0, 0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33) // 配置收发：Read/Write/Indicate 特征 UUID 33333333-2222-2222-1111-111100000006。
-#define BLE_CONFIG_FUNC_UART 0x01 // 接收端→发送端：7 字节串口参数，依次为大端波特率4字节、数据位/停止位/校验位各1字节；停止位、校验位沿用 USB CDC 编码。
-#define BLE_CONFIG_UART_DATA_SIZE 7 // 接收端→发送端：串口配置数据长度，不含 BLE、功能码及长度字段。
-#define BLE_CONFIG_STOP_BITS_1 0 // 接收端→发送端串口参数：停止位字段 00 表示 1 位，沿用 USB CDC 编码。
-#define BLE_CONFIG_STOP_BITS_1_5 1 // 接收端→发送端串口参数：停止位字段 01 表示 1.5 位，不是浮点数。
-#define BLE_CONFIG_STOP_BITS_2 2 // 接收端→发送端串口参数：停止位字段 02 表示 2 位。
-#define BLE_CONFIG_PARITY_NONE 0 // 接收端→发送端串口参数：校验位字段 00 表示无校验，沿用 USB CDC 编码。
-#define BLE_CONFIG_PARITY_ODD 1 // 接收端→发送端串口参数：校验位字段 01 表示奇校验。
-#define BLE_CONFIG_PARITY_EVEN 2 // 接收端→发送端串口参数：校验位字段 02 表示偶校验。
-#define BLE_CONFIG_PARITY_MARK 3 // 接收端→发送端串口参数：校验位字段 03 表示 Mark，校验位固定为 1。
-#define BLE_CONFIG_PARITY_SPACE 4 // 接收端→发送端串口参数：校验位字段 04 表示 Space，校验位固定为 0。
-#define BLE_CONFIG_FUNC_IPV4 0x02 // 发送端→接收端：STA IPv4，4 字节网络序，不是 ASCII 文本。
-#define BLE_CONFIG_FUNC_UDP_PORT 0x03 // 发送端→接收端：UDP 监听端口，4 字节无符号大端整数，有效值 1000..9999。
+#include "../../common/ble_config.h"
 
 // 事件编号逐条入队，不是事件位掩码，不支持按位或组合投递。
 #define RECEIVER_EVENT_1 1U // 事件1：预留业务事件，由独立处理函数执行。

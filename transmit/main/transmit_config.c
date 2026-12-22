@@ -1,11 +1,11 @@
 #include "transmit_config.h"
 #include "nimble/nimble_port.h"
 #include "wifi_station.h"
-#include "udp_sender.h"
+#include "data_relay.h"
 #include "transmit_uart.h"
 #include "esp_log.h"
 #include <string.h>
-#include "../../receive/main/receiver_def.h"
+#include "../../common/ble_config.h"
 
 /* 校验发送端收到的一份完整 ATT 配置帧；不接受尾部填充或跨 ATT 拼帧。 */
 static bool ble_config_frame_valid(const uint8_t *frame, size_t length)
@@ -37,9 +37,9 @@ static uint16_t value_length;
 
 static void report_endpoint(struct ble_npl_event *event)
 {
-    receiver_wifi_status_t wifi;
-    uint16_t port = udp_sender_local_port();
-    bool ready = receiver_wifi_get_status(&wifi) == ESP_OK && wifi.has_ip && port != 0;
+    transmit_wifi_status_t wifi;
+    uint16_t port = data_relay_local_port();
+    bool ready = transmit_wifi_get_status(&wifi) == ESP_OK && wifi.has_ip && port != 0;
     if (!pending) {
         if (!ready) {
             phase = 0; reported_ip = 0; reported_port = 0;
@@ -143,7 +143,8 @@ int transmit_config_access(uint16_t conn, uint16_t attr,
         if (ble_hs_mbuf_to_flat(ctxt->om, frame, sizeof(frame), NULL) != 0)
             return BLE_ATT_ERR_UNLIKELY;
         if (!ble_config_frame_valid(frame, length)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-        if (frame[3] == BLE_CONFIG_FUNC_UART) {
+        switch (frame[3]) {
+        case BLE_CONFIG_FUNC_UART: {
             if (frame[4] != BLE_CONFIG_UART_DATA_SIZE) {
                 return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
@@ -160,6 +161,10 @@ int transmit_config_access(uint16_t conn, uint16_t attr,
                 return err == ESP_ERR_TIMEOUT || err == ESP_ERR_NO_MEM
                            ? BLE_ATT_ERR_INSUFFICIENT_RES : BLE_ATT_ERR_UNLIKELY;
             }
+            break;
+        }
+        default:
+            break;
         }
         // 未定义功能保持原有帧存取行为；串口命令仅在校验并成功入队后保存，不在 BLE 回调等待硬件。
         memcpy(value, frame, length); value_length = length;

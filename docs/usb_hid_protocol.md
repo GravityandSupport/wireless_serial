@@ -341,7 +341,7 @@ setter 失败尝试回滚并记录错误。ATT 确认仅表示入队，实际应
 
 ### 发送端 UART 与 UDP 转发
 
-`transmit/main/transmit_uart.c/.h` 提供 `transmit_uart_init()` 与
+`transmit/main/transmit_uart.cpp/.h` 提供 `transmit_uart_init()` 与
 `transmit_uart_send(data, length, written)` 与 `transmit_uart_request_config()`，初始化由 `app_main()` 调用。
 驱动初始化与 select 接入参照 ESP-IDF v5.2.1 官方 `examples/system/select/main/select_example.c`。
 默认 UART1、115200、8N1、无流控，TX GPIO17、RX GPIO16，可在 menuconfig 的
@@ -406,3 +406,25 @@ stop/start 仅关闭/重建底层 socket，保留 KCP 状态、应用队列和�
 验证：两端 IDF 构建；接收端受控队列/USB/socket 回归；tests/kcp_transport_test.c 直接编译
 真实 KCP，在双向 400 条 64/1024 字节消息中注入丢包、重排、重复、输出失败和 2 秒消费暂停，
 核对顺序、二进制内容、不重复及待确认段数上限。此测试不替代真机 Wi-Fi/USB/UART 压力测试。
+
+
+## 发送端框架重构（2026-12-22，当前代码实现边界）
+
+本节以当前源码为准，覆盖上文已过时的转发实现路径及 KCP 迁移说明：当前两端实际使用裸 UDP，
+本次重构没有引入 KCP，也没有修改 HID、BLE UUID、ATT 配置数据及字节序。
+
+- 发送端 main.c 只按顺序初始化 NVS、STA、中继、UART、BLE。
+  广播、GAP 回调、配对配置及 NimBLE 主机任务集中到 transmit_connect.c/.h，保留现有断连重启策略。
+- data_relay.cpp/.h 替代 udp_sender.c/.h，统一通过 data_relay_uart_push()、
+  data_relay_udp_push() 复制入队，data_relay_udp_start() 更新目标，
+  data_relay_local_port() 提供实际绑定端口；GATT 回调不创建或等待转发线程。
+- UART→UDP 与 UDP→UART 各用容量 10 的静态 ThreadSafeBoundedQueue，每条分别最多 64/1024 字节，
+  满时丢新数据；独立 SafeThread 保留在途包重试。UDP 只接收指定对端，超长报文整包丢弃。
+  Wi-Fi 断开撤销端口发布并回收 socket，重连复用端口或冲突重选，业务队列和发送线程继续保留数据。
+- transmit_uart.cpp 的 UART 接收和参数应用也使用 SafeThread；参数队列容量仍为 4。
+  参数校验、ATT 返回码、TX→RX 加锁、排空 TX 后使用 setter 及失败回滚语义不变。
+- 发送端 Wi-Fi 接口统一使用 transmit_wifi_*，保留原 menuconfig 配置键及凭据成对应用流程。
+  BLE 通用配置常量统一位于 common/ble_config.h；接收端 receiver_def.h 包含该公共头，原调用入口兼容。
+- tests/run_transmit_relay_test.py 编译完整中继源文件并运行真实有界队列、SafeThread 和回环 UDP，
+  检查复制/FIFO/满队列、发送失败重试、对端过滤、超长包、UART 部分发送及断网恢复。
+  这些主机检查不替代 ESP-IDF 固件编译、RTOS 调度与双设备硬件验证。

@@ -1,5 +1,25 @@
 # 项目记忆
 
+## 发送端框架重构（2026-12-22，当前实现覆盖旧转发路径）
+
+- 对齐接收端组织：main.c 仅初始化；BLE 广播、GAP、主机任务在 transmit_connect.c/.h；
+  data_relay.cpp/.h 替代 udp_sender.c/.h，集中 UART↔UDP 队列及三个 SafeThread。
+- 两端复用 receive/main/ThreadSafeBoundedQueue.h、safe_thread.cpp/.h，不复制实现。
+  转发每方向队列容量 10、每条上限仍为 64/1024，满时丢新包；在途包失败持续重试，UART 仅续传后缀。
+- transmit_uart.cpp 替代 .c，接收及配置应用也改用 SafeThread，配置队列容量仍为 4；
+  参数范围、Mark/Space 拒绝、TX→RX 锁顺序、TX 排空与 setter 失败回滚保持原语义。
+- Wi-Fi API/类型统一 transmit_wifi_* / TRANSMIT_WIFI_*，保留 CONFIG_RECEIVE_WIFI_* 配置键。
+  凭据成对应用与有限重连仍由默认 Wi-Fi 事件循环串行处理，不再额外增加控制事件线程。
+- BLE 配置宏提到 common/ble_config.h，receiver_def.h 包含公共头保留兼容；线协议不变。
+  transmit_config.c 保留 NimBLE 线程内的 indication 状态和先 IP 后端口确认顺序。
+- 当前两端实际源码为裸 UDP，本次不恢复 KCP；下文旧 KCP 迁移记录不代表当前实现。
+  Wi-Fi 断开时中继撤销端口并关闭 socket，重连复用端口或冲突重选，两个队列及在途包保留。
+  BLE 断连仍按既有发送端行为重启，不能把该重启等同于普通 Wi-Fi socket 重建。
+- tests/run_transmit_relay_test.py 使用完整中继源码、真实队列/SafeThread 与回环 UDP 验证转发；
+  tests/run_uart_config_test.py 已适配 C++ UART 和真实参数队列。主机测试不替代 ESP-IDF 与硬件验证。
+- 当前 run_ota_test.py 在 state_is_ota() 断言处失败，原始 HEAD 临时副本已复现相同问题；
+  属于既有 OTA 代码/测试不一致，本次发送端重构不修改 OTA。
+
 ## 公共 CDC OTA（2026-12-22，覆盖旧额度协议）
 
 - ota.cpp/.h 替代 receiver_ota.c/.h，按用户伪代码实现；ota_start() 无参数，接收线程直接调用 HID 接收确认接口，

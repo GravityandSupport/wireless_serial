@@ -281,7 +281,6 @@ static void hid_receive_task(void)
             case RECEIVER_HID_SUB_OTA_START: {
                 const esp_err_t result = data_length == 0 ? ota_start() : ESP_ERR_INVALID_ARG;
                 if (result == ESP_OK) {
-                    // 结束接口按系统标志检查会话，准备回复前先发布 OTA 状态。
                     system_state_lock();
                     system_state_get()->ota_in_progress = true;
                     system_state_unlock();

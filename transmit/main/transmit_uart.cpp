@@ -11,12 +11,12 @@
 #include "esp_vfs_dev.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/queue.h"
+#include "../../receive/main/ThreadSafeBoundedQueue.h"
+#include "../../receive/main/safe_thread.h"
 #include "sdkconfig.h"
-#include "udp_sender.h"
+#include "data_relay.h"
 #include "soc/uart_reg.h"
-#include "../../receive/main/receiver_def.h"
+#include "../../common/ble_config.h"
 
 #define DATA_UART UART_NUM_1
 static const char *TAG = "transmit_uart";
@@ -24,9 +24,13 @@ static int uart_fd = -1;
 /* 配置任务按 TX→RX 顺序加锁；普通收发各持一把锁，长包发送不会阻塞另一方向读取。 */
 static _lock_t tx_lock;
 static _lock_t rx_lock;
-static QueueHandle_t config_queue;
 static uart_config_t active_config;
-#define UART_CONFIG_QUEUE_COUNT 4
+constexpr size_t UART_CONFIG_QUEUE_COUNT = 4;
+// 参数任务与接收任务复用接收端框架；队列满时拒绝新配置，不覆盖旧请求。
+static ThreadSafeBoundedQueue<uart_config_t> config_queue(
+    UART_CONFIG_QUEUE_COUNT, ThreadSafeBoundedQueue<uart_config_t>::FullPolicy::Drop);
+static SafeThread config_thread;
+static SafeThread receive_thread;
 
 static esp_err_t uart_apply_settings(const uart_config_t *config)
 {
@@ -65,11 +69,11 @@ static void uart_apply_requested_config(const uart_config_t *config)
     }
 }
 
-static void uart_config_task(void *arg)
+static void uart_config_task(void)
 {
     uart_config_t config;
-    for (;;) {
-        if (xQueueReceive(config_queue, &config, portMAX_DELAY) == pdTRUE) {
+    while (config_thread.isRunning()) {
+        if (config_queue.timed_pop(config, 20)) {
             uart_apply_requested_config(&config);
         }
     }
@@ -86,7 +90,7 @@ esp_err_t transmit_uart_request_config(uint32_t baud_rate, uint8_t data_bits,
     if (parity == BLE_CONFIG_PARITY_MARK || parity == BLE_CONFIG_PARITY_SPACE) {
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (uart_fd < 0 || config_queue == NULL) return ESP_ERR_INVALID_STATE;
+    if (uart_fd < 0) return ESP_ERR_INVALID_STATE;
     uint32_t source_hz = 0;
     esp_err_t err = uart_get_sclk_freq(UART_SCLK_DEFAULT, &source_hz);
     if (err != ESP_OK) return err;
@@ -114,22 +118,24 @@ esp_err_t transmit_uart_request_config(uint32_t baud_rate, uint8_t data_bits,
     default: config.parity = UART_PARITY_DISABLE; break;
     }
     // BLE 主机回调只复制请求，不获取串口锁，不等待正在发送的数据或配置任务。
-    return xQueueSend(config_queue, &config, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return config_queue.push(config) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
-static void uart_receive_task(void *arg)
+static void uart_receive_task(void)
 {
     uint8_t data[TRANSMIT_UART_UDP_SIZE];
-    for (;;) {
+    while (receive_thread.isRunning()) {
         fd_set reads;
         FD_ZERO(&reads);
         FD_SET(uart_fd, &reads);
         /* 每轮重建集合；等待由 UART 驱动中断唤醒，不轮询字节。 */
-        int ready = select(uart_fd + 1, &reads, NULL, NULL, NULL);
+        // 有限等待允许停止线程；只有可读后才进入 RX 锁，不阻塞参数切换。
+        struct timeval timeout = {0, 20000};
+        int ready = select(uart_fd + 1, &reads, NULL, NULL, &timeout);
         if (ready < 0) {
             if (errno != EINTR) {
                 ESP_LOGW(TAG, "UART select failed: %d", errno);
-                vTaskDelay(pdMS_TO_TICKS(20));
+                SafeThread::msDelay(20);
             }
             continue;
         }
@@ -138,7 +144,7 @@ static void uart_receive_task(void *arg)
             _lock_acquire(&rx_lock);
             ssize_t length = read(uart_fd, data, sizeof(data));
             _lock_release(&rx_lock);
-            if (length > 0 && !udp_sender_enqueue_uart(data, (size_t)length)) {
+            if (length > 0 && !data_relay_uart_push(data, (size_t)length)) {
                 ESP_LOGW(TAG, "UART-to-UDP queue full; dropping new data");
             } else if (length < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 ESP_LOGW(TAG, "UART read failed: %d", errno);
@@ -174,23 +180,14 @@ esp_err_t transmit_uart_init(void)
     esp_vfs_dev_uart_port_set_rx_line_endings(DATA_UART, ESP_LINE_ENDINGS_LF);
     esp_vfs_dev_uart_port_set_tx_line_endings(DATA_UART, ESP_LINE_ENDINGS_LF);
     active_config = config;
-    config_queue = xQueueCreate(UART_CONFIG_QUEUE_COUNT, sizeof(uart_config_t));
-    if (config_queue == NULL) { err = ESP_ERR_NO_MEM; goto fail; }
-    TaskHandle_t config_task = NULL;
-    if (xTaskCreate(uart_config_task, "uart_config", 3072, NULL, 5, &config_task) != pdPASS) {
-        err = ESP_ERR_NO_MEM; goto fail;
-    }
-    if (xTaskCreate(uart_receive_task, "uart_select", 3072, NULL, 5, NULL) != pdPASS) {
-        // BLE 尚未启动，没有配置生产者；该任务仅阻塞在空队列，可安全回收本轮资源。
-        vTaskDelete(config_task);
-        err = ESP_ERR_NO_MEM; goto fail;
-    }
+    config_thread.set_callback(uart_config_task);
+    receive_thread.set_callback(uart_receive_task);
+    config_thread.start("uart_config");
+    receive_thread.start("uart_select");
     ESP_LOGI(TAG, "UART1 TX=%d RX=%d baud=%d 8N1", CONFIG_TRANSMIT_UART_TX_GPIO,
              CONFIG_TRANSMIT_UART_RX_GPIO, CONFIG_TRANSMIT_UART_BAUD_RATE);
     return ESP_OK;
 fail:
-    if (config_queue != NULL) vQueueDelete(config_queue);
-    config_queue = NULL;
     if (uart_fd >= 0) close(uart_fd);
     uart_fd = -1;
     uart_driver_delete(DATA_UART);

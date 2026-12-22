@@ -30,9 +30,9 @@
 #include "services/ans/ble_svc_ans.h"
 #include "bleprph.h"
 #include "wifi_station.h"
-#include "udp_sender.h"
+#include "data_relay.h"
 #include "transmit_config.h"
-#include "../../receive/main/receiver_def.h"
+#include "../../common/ble_config.h"
 
 static const char *TAG = "gatt_svr";
 
@@ -156,9 +156,9 @@ gatt_svr_write_text(struct os_mbuf *om, char *dst, uint16_t size)
 static int
 gatt_svr_write_wifi_credential(struct os_mbuf *om, bool is_ssid)
 {
-    char credential[RECEIVER_WIFI_PASSWORD_MAX_LEN + 1] = {0};
+    char credential[TRANSMIT_WIFI_PASSWORD_MAX_LEN + 1] = {0};
     uint16_t len = OS_MBUF_PKTLEN(om);
-    uint16_t max_len = is_ssid ? RECEIVER_WIFI_SSID_MAX_LEN : RECEIVER_WIFI_PASSWORD_MAX_LEN;
+    uint16_t max_len = is_ssid ? TRANSMIT_WIFI_SSID_MAX_LEN : TRANSMIT_WIFI_PASSWORD_MAX_LEN;
 
     if (len > max_len || (is_ssid && len == 0)) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -169,8 +169,8 @@ gatt_svr_write_wifi_credential(struct os_mbuf *om, bool is_ssid)
     if (memchr(credential, '\0', len) != NULL) { // 不允许出现 \0 字符
         return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
     }
-    esp_err_t err = is_ssid ? receiver_wifi_set_ssid(credential)
-                           : receiver_wifi_set_password(credential);
+    esp_err_t err = is_ssid ? transmit_wifi_set_ssid(credential)
+                           : transmit_wifi_set_password(credential);
     credential[len] = '\0';
     ESP_LOGI(TAG, "Setting WiFi %s: %s", is_ssid ? "SSID" : "password", credential);
     memset(credential, 0, sizeof(credential));
@@ -291,7 +291,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
                 return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
             }
             /* 接收端端口最后写入；更新 UART→UDP 目标，不再生成测试报文。 */
-            esp_err_t err = udp_sender_start(gatt_svr_ipv4, (uint16_t)strtoul(text, NULL, 10));
+            esp_err_t err = data_relay_udp_start(gatt_svr_ipv4, (uint16_t)strtoul(text, NULL, 10));
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Failed to start UDP sender; rc=%s", esp_err_to_name(err));
                 if (err == ESP_ERR_INVALID_ARG) {
