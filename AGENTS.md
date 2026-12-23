@@ -17,44 +17,31 @@
   BLE 断连仍按既有发送端行为重启，不能把该重启等同于普通 Wi-Fi socket 重建。
 - tests/run_transmit_relay_test.py 使用完整中继源码、真实队列/SafeThread 与回环 UDP 验证转发；
   tests/run_uart_config_test.py 已适配 C++ UART 和真实参数队列。主机测试不替代 ESP-IDF 与硬件验证。
-- 当前 run_ota_test.py 在 state_is_ota() 断言处失败，原始 HEAD 临时副本已复现相同问题；
-  属于既有 OTA 代码/测试不一致，本次发送端重构不修改 OTA。
+- 发送端重构时发现的 OTA 测试状态发布不一致，已在后续 2048 字节 OTA 改造中按真实 HID 调用顺序更新测试。
 
-## 公共 CDC OTA（2026-12-22，覆盖旧额度协议）
+## 公共 CDC OTA（2048 字节逐块确认，覆盖旧逐包确认）
 
-- ota.cpp/.h 替代 receiver_ota.c/.h，按用户伪代码实现；ota_start() 无参数，接收线程直接调用 HID 接收确认接口，
-  不再采用确认回调注册或独立 active 变量。ota_is_active() 直接查询两个 SafeThread 的 isRunning()。
-- OTA 两条文件作用域静态队列：CDC 接收队列长度 1，待写入队列长度 30，不使用智能指针。
-  不使用 lifecycle_mutex、ready_mutex、ready_condition、prepared；开始/结束由控制线程串行调用。
-- ota_start 先拒绝运行中的会话，再关闭队列、等待旧线程退出并清理旧句柄和残留数据，reopen 后复用静态队列。
-  同步准备非运行分区，失败返回错误；成功启动写入及接收线程，HID 开始分支在准备回复前持系统锁设置 ota_in_progress=true。
-- cdc_rx 通过 ota_is_active() 分流到 ota_push 或 data_relay_cdc_push，不获取系统状态锁。
-  ota_push 非阻塞复制到接收队列；空指针、非法长度或队列满/关闭返回 false，不覆盖、不回退中继。
-  接收线程无限阻塞 push 到写入队列，成功后直接回复单字节 00，HID 忙时最多重试 30 秒。
-- ota_abort() 关闭两个队列、stop(false) 请求两线程退出，清除系统 OTA 标志，不等待线程结束。
-  写入线程在当前 Flash 调用结束后释放句柄，防止跨线程提前 abort；错误时停止写入，残留数据在下次开始时清理。
-  不设置 session_result、handle_open 或独立 active 变量，不传递中断错误码；interrupt_ota() 无参数。
-  长度越界、写入失败或确认超时直接中断，以已有系统 OTA 标志区分正常结束和错误停止。
-- ota_finish 正常结束先等待接收线程排空，再等待写入线程排空，两个等待均无超时；
-  校验实际写入长度，调用 esp_ota_end/esp_ota_set_boot_partition，返回结果并清除系统 OTA 标志，不自动重启。
-  finish 在线程均不运行时直接返回状态错误，由下一次 start 等待旧线程回收。
-  正常停止须同时满足停止请求和队列为空；错误中断不继续排空写入。长度错误直接返回，不允许被 end 的结果覆盖。
-- HID 2010/01 无数据开始，2010/02 为 4 字节大端总长度，均不变。
-  2010/03 的逐包回复改为单字节：AA 55 20 10 03 01 00 表示成功、可发下一包，
-  AA 55 20 10 03 01 01 表示未接收、须原样重发当前包；拒收且未入队时才发送 01。
-  设备准备完成回复 AA 55 20 10 01 00，OTA 完成回复 AA 55 20 10 05 00，均无数据。
-  Python 保留旧 2010/03 五字节会话状态解析兼容，新固件以 01/05 空数据回复为准。
-- 新增设备→PC 2010/04 空数据失败报告：AA 55 20 10 04 00，由 interrupt_ota 内提交一次，不阻塞等 HID。
-  cdc_queue.timed_pop(packet, 20) 连续超时 500 次（约 10 秒）触发中断，成功取包清零；正常停止/关闭不计超时。
-  Python 在任一 OTA 等待阶段收到 2010/04 都停止上传，不能当作单包 01 重发。
-- Python 等 READY 后每次 write 最多 64 字节，收到 00 才前进，收到 01 只重发同一包；尾包不补零且确认后才结束。
-  每包最多等待 45 秒，重发不延长期限；超时不重发，串口短写或异常停止，不续写未知结果的数据。
-- data_relay.cpp 的 HID OTA 分支已接入 ota_start/ota_finish：开始必须空数据，成功发布系统 OTA 标志后回复 2010/01；
-  结束必须四字节大端总长度，成功回复 2010/05；失败或参数长度不符回复 2010/04，回复均无数据。
-  普通 CDC 收发仍在 data_relay_udp_init 初始化，data_relay_init 只初始化 HID 和事件线程。
-- tests/run_ota_test.py 编译真实 OTA/队列/SafeThread 和 C USB 回调，验证两级队列、正常排空、非阻塞中断、句柄释放和重启等待；
-  host_pc/test_hid_sender.py 验证主机协议。Python hidapi 排空仍使用正数 1 ms，不能用无限等待的 read(size, 0)。
-- 完整线协议与当前接入边界以 docs/usb_hid_protocol.md 为准。
+- ota.cpp/.h 只保留 write_queue（当前容量 50）和写入 SafeThread；删除 cdc_queue、cdc_receive_task。
+  CDC 回调调用 C 接口 ota_push，数据追加到一个静态 std::vector<uint8_t>，互斥保护，容量上限 2048；
+  不按 USB 64 字节分包回复，超额标记整块无效，封口时统一拒收。
+- PC 每次 CDC write 最多 2048 字节，然后发 2010/05，携带 2 字节大端本次块长度（1..2048）。
+  满块 AA 55 20 10 05 02 08 00，123 字节尾块 AA 55 20 10 05 02 00 7B，不补零。
+- HID 分支调用 ota_commit_block(length)，最多等待尾部 CDC 回调 100 ms，再校验声明长度并零等待复制进 write_queue。
+  成功回复 AA 55 20 10 03 01 00，失败清空接收块并回复 AA 55 20 10 03 01 01；主机重发整个原块及封口。
+  成功块不能再次入队；确认丢失时 PC 超时停止，不通过超时重发未知结果的数据。
+- 2010/01 开始、2010/02 的 4 字节大端总长度不变。2010/05 按方向区分：
+  PC→设备为有长度的块封口，设备→PC 仍为空数据整份 OTA 完成；2010/04 空数据为失败。
+- ota_start 同步准备分区；控制线程在准备成功后发布 ota_in_progress=true 并回复 READY。
+  ota_is_active 查询写入线程，不新增 active 状态；开始/结束由 HID 控制线程串行处理。
+  正常 finish 排空已确认写队列，检查没有未封口数据及总长，校验镜像并设置启动分区。
+  当前 HID 结束分支回复成功后延迟 3 秒自动重启。
+- ota_abort 关闭写队列、stop(false) 请求退出，清除系统标志；当前 Flash 调用返回后写入线程回收句柄。
+  空闲超时由写入线程检查：队列空且最近 CDC 接收超过约 10 秒则中断，上报 2010/04。
+- HID 端点保持 10 ms 轮询；Python 进度每 150 ms 最多刷新一次，每块等待最多 45 秒，01 重试不延长期限。
+  hidapi 排空仍用正数 1 ms；短写或异常停止，不续写未知前缀。
+- tests/run_ota_test.py 验证真实 OTA/队列/SafeThread/C USB 回调的块封口、尾块、队列满重发、排空及回收；
+  host_pc/test_hid_sender.py 验证主机线协议。测试按真实 HID START 分支在准备后发布系统 OTA 标志。
+  完整协议与接入边界以 docs/usb_hid_protocol.md 为准，主机测试不替代硬件联调。
 
 ## 接收端 CDC 与 UDP 双向转发
 

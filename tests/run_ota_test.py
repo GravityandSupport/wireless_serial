@@ -1,4 +1,4 @@
-"""编译真实 OTA 双线程和 USB 回调，验证两级队列、排空退出与分流，不替代硬件测试。"""
+"""编译真实 OTA 写入线程和 USB 回调，验证 2048 字节封口、尾包、重发和队列背压，不替代硬件测试。"""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -152,162 +152,100 @@ static void reset() {
     relayed.clear();
     usb_offset = 0;
 }
-int main() {
-    uint8_t packet[64];
-    for (unsigned i = 0; i < sizeof(packet); ++i) packet[i] = i;
-    assert(!ota_push(packet, 1));
-    assert(ota_finish(1) == ESP_ERR_INVALID_STATE);
-    no_partition = true;
-    assert(ota_start() == ESP_ERR_NOT_FOUND);
-    assert(!ota_is_active());
-    reset();
-    begin_rc = ESP_FAIL;
-    assert(ota_start() == ESP_FAIL);
-    assert(abort_calls == 0);
-    reset();
-    busy_replies = 1;
-    assert(ota_start() == ESP_OK);
-    assert(state_is_ota());
-    assert(ota_start() == ESP_ERR_INVALID_STATE);
-    // USB 回调独立分流，OTA 不依赖普通 CDC/UDP 中继线程或系统状态锁。
-    usb_input = {std::vector<uint8_t>(packet, packet + 64)};
-    run_cdc_rx();
-    expect_reply(0);
-    usb_input.push_back(std::vector<uint8_t>(packet, packet + 7));
-    run_cdc_rx();
-    // 不等最后一份确认就结束，也必须排空接收队列和写入队列。
-    assert(ota_finish(71) == ESP_OK);
-    expect_reply(1);
-    assert(relayed.empty());
-    assert(flash.size() == 71 && flash[63] == 63 && flash[64] == 0 && flash.back() == 6);
-    assert(boot_calls == 1 && end_calls == 1 && abort_calls == 0);
-    assert(write_id != receive_id && write_id != std::this_thread::get_id());
-    assert(receive_id != std::this_thread::get_id());
-    assert(callback_calls == 3);
-    usb_input.push_back({4, 5, 6});
-    run_cdc_rx();
-    assert(relayed == (std::vector<std::vector<uint8_t>>{{4, 5, 6}}));
-    // 连续会话无需额外代数，接收线程的局部累计长度在新线程中归零。
-    assert(ota_start() == ESP_OK);
-    assert(ota_push(packet, 1));
-    expect_reply(2);
-    assert(ota_finish(1) == ESP_OK);
-    // Flash 阻塞时允许 30 个等待包，下一包必须在 OTA 接收线程中阻塞，不提前确认。
-    reset();
-    block_write = true;
-    assert(ota_start() == ESP_OK);
-    assert(ota_push(packet, 64));
-    expect_reply(0);
-    {
-        std::unique_lock<std::mutex> lock(gate);
-        assert(changed.wait_for(lock, 2s, [] { return entered; }));
+static esp_err_t start_session() {
+    const auto result = ota_start();
+    if (result == ESP_OK) {
+        // 与 HID START 分支一致，准备成功后再发布系统 OTA 状态。
+        std::lock_guard<std::mutex> lock(state_mutex);
+        system_state.ota_in_progress = true;
     }
-    for (unsigned i = 1; i <= 30; ++i) {
-        assert(ota_push(packet, 64));
-        expect_reply(i);
-    }
-    assert(ota_push(packet, 64));
-    {
-        std::unique_lock<std::mutex> lock(replies_mutex);
-        assert(!replied.wait_for(lock, 30ms, [] { return replies.size() > 31; }));
-    }
-    auto finisher = std::async(std::launch::async, [] { return ota_finish(32 * 64); });
-    assert(finisher.wait_for(30ms) == std::future_status::timeout);
-    {
-        std::lock_guard<std::mutex> lock(gate);
-        block_write = false;
-    }
-    changed.notify_all();
-    assert(finisher.wait_for(2s) == std::future_status::ready);
-    assert(finisher.get() == ESP_OK);
-    expect_reply(31);
-    assert(flash.size() == 32 * 64);
-    // 卡住确认回调后，接收队列只能再保存一包；满时立即失败且不泄漏到中继。
-    reset();
-    block_reply = true;
-    assert(ota_start() == ESP_OK);
-    assert(ota_push(packet, 64));
-    {
-        std::unique_lock<std::mutex> lock(replies_mutex);
-        assert(replied.wait_for(lock, 2s, [] { return reply_entered; }));
-    }
-    assert(ota_push(packet, 64));
-    auto overflow = std::async(std::launch::async, [&] { return ota_push(packet, 64); });
-    assert(overflow.wait_for(100ms) == std::future_status::ready);
-    assert(!overflow.get());
-    usb_input = {std::vector<uint8_t>(packet, packet + 64)};
-    run_cdc_rx();
-    assert(relayed.empty());
-    ota_abort();
-    assert(!state_is_ota());
-    auto failed_finish = std::async(std::launch::async, [] { return ota_finish(128); });
-    // 按当前接口，两个线程已请求停止时，finish 直接返回状态错误；由下一次 start 等待回收。
-    assert(failed_finish.wait_for(100ms) == std::future_status::ready);
-    assert(failed_finish.get() == ESP_ERR_INVALID_STATE);
-    auto resume = std::async(std::launch::async, [] { return ota_start(); });
-    assert(resume.wait_for(30ms) == std::future_status::timeout);
-    {
-        std::lock_guard<std::mutex> lock(replies_mutex);
-        block_reply = false;
-    }
-    replied.notify_all();
-    assert(resume.wait_for(2s) == std::future_status::ready);
-    assert(resume.get() == ESP_OK);
-    assert(boot_calls == 0 && abort_calls == 1);
-    assert(std::any_of(replies.begin(), replies.end(), [](const auto &reply) { return reply[0] == 3; }));
-    assert(ota_finish(0) == ESP_ERR_INVALID_SIZE);
-    // 中断不能等待仍在进行的 Flash 写入；下一轮开始须等待旧线程退出后才能复用句柄。
-    reset();
-    block_write = true;
-    assert(ota_start() == ESP_OK);
-    assert(ota_push(packet, 64));
-    expect_reply(0);
-    {
-        std::unique_lock<std::mutex> lock(gate);
-        assert(changed.wait_for(lock, 2s, [] { return entered; }));
-    }
-    auto aborter = std::async(std::launch::async, [] { ota_abort(); });
-    assert(aborter.wait_for(100ms) == std::future_status::ready);
-    aborter.get();
-    assert(!state_is_ota());
-    assert(abort_calls == 0);
-    auto restart = std::async(std::launch::async, [] { return ota_start(); });
-    assert(restart.wait_for(30ms) == std::future_status::timeout);
-    {
-        std::lock_guard<std::mutex> lock(gate);
-        block_write = false;
-    }
-    changed.notify_all();
-    assert(restart.wait_for(2s) == std::future_status::ready);
-    assert(restart.get() == ESP_OK);
-    assert(abort_calls == 1 && state_is_ota());
-    assert(ota_push(packet, 1));
-    assert(ota_finish(1) == ESP_OK);
-    // 错误长度、分区越界、写入失败、校验失败及切换失败都不能返回成功。
-    for (unsigned mode = 0; mode < 10; ++mode) {
-        reset();
-        if (mode == 2) partition.size = 32;
-        if (mode == 3) write_rc = ESP_FAIL;
-        if (mode == 4) end_rc = ESP_FAIL;
-        if (mode == 5) boot_rc = ESP_FAIL;
-        assert(ota_start() == ESP_OK);
-        if (mode < 6) assert(ota_push(packet, 64));
-        if (mode == 7) assert(!ota_push(nullptr, 1));
-        if (mode == 8) assert(!ota_push(packet, 0));
-        if (mode == 9) assert(!ota_push(packet, 65));
-        assert(ota_finish(mode == 0 ? 63 : mode == 1 ? 0 : 64) != ESP_OK);
-        assert(!ota_is_active());
-        // start 等待错误中断的旧线程退出后，才能检查资源回收结果和开始下一轮。
-        assert(ota_start() == ESP_OK);
-        assert(boot_calls == (mode == 5 ? 1 : 0));
-        assert(abort_calls == ((mode == 4 || mode == 5) ? 0 : 1));
-        assert(ota_finish(0) == ESP_ERR_INVALID_SIZE);
-    }
-    reset();
-    assert(ota_start() == ESP_OK);
-    assert(ota_push(packet, 1));
-    assert(ota_finish(1) == ESP_OK);
+    return result;
 }
+static void feed(const std::vector<uint8_t> &block) {
+    for (size_t n = 0; n < block.size(); n += 64)
+        assert(ota_push(block.data() + n, std::min<size_t>(64, block.size() - n)));
+}
+static bool seal(uint32_t length) {
+    bool ok = ota_commit_block(length);
+    receiver_usb_ota_pack_status_report(ok ? 0 : 1);
+    return ok;
+}
+int main() {
+    std::vector<uint8_t> block(2048);
+    for (size_t i = 0; i < block.size(); ++i) block[i] = i;
+    assert(!ota_push(block.data(), 1));
+    assert(ota_finish(1) == ESP_ERR_INVALID_STATE);
+    no_partition = true;assert(start_session() == ESP_ERR_NOT_FOUND);reset();
+    begin_rc = ESP_FAIL;assert(start_session() == ESP_FAIL);assert(abort_calls == 0);reset();
+    assert(start_session() == ESP_OK && state_is_ota());
+    assert(ota_start() == ESP_ERR_INVALID_STATE);
+    // CDC 每次仍读 64 字节，但整个块收到后也不能提前回复，必须等待 HID 封口。
+    for (size_t i = 0; i < block.size(); i += 64)
+        usb_input.emplace_back(block.begin() + i, block.begin() + i + 64);
+    run_cdc_rx();assert(replies.empty() && relayed.empty());
+    assert(seal(2048));expect_reply(0);
+    const std::vector<uint8_t> tail{1, 2, 0, 4, 5, 6, 255};
+    feed(tail);assert(seal(tail.size()));expect_reply(1);
+    assert(ota_finish(block.size() + tail.size()) == ESP_OK);
+    auto expected = block;expected.insert(expected.end(), tail.begin(), tail.end());
+    assert(flash == expected && boot_calls == 1 && end_calls == 1);
+    assert(write_id != std::this_thread::get_id());
+    usb_input.push_back({4, 5, 6});run_cdc_rx();
+    assert(relayed == (std::vector<std::vector<uint8_t>>{{4, 5, 6}}));
+    // 短块、声明过小、超额块都丢弃整块；重传成功不能留下旧前缀或重复写入。
+    reset();assert(start_session() == ESP_OK);
+    feed(tail);assert(!seal(2048));expect_reply(0, 1);
+    feed(block);assert(!seal(2047));expect_reply(1, 1);
+    feed(block);assert(ota_push(tail.data(), 1));assert(!seal(2048));expect_reply(2, 1);
+    assert(!ota_commit_block(0));assert(!ota_commit_block(2049));
+    assert(!ota_push(nullptr, 1));assert(!ota_push(block.data(), 0));
+    feed(block);assert(seal(2048));expect_reply(3);
+    assert(ota_finish(2048) == ESP_OK && flash == block);
+    // HID 封口先到时释放接收锁等待尾部 CDC 回调，不能让 USB 追加线程死锁。
+    reset();assert(start_session() == ESP_OK);
+    auto marker = std::async(std::launch::async, [] { return ota_commit_block(2048); });
+    std::this_thread::sleep_for(5ms);feed(block);
+    assert(marker.wait_for(2s) == std::future_status::ready && marker.get());
+    assert(ota_finish(2048) == ESP_OK && flash == block);
+    // Flash 阻塞时写队列满必须立即拒收当前整块，释放空间后重传，不得提前确认或阻塞 USB。
+    reset();partition.size = 200000;block_write = true;assert(start_session() == ESP_OK);
+    feed(block);assert(ota_commit_block(2048));
+    {std::unique_lock<std::mutex> lock(gate);assert(changed.wait_for(lock, 2s, [] { return entered; }));}
+    unsigned queued = 0;
+    for (; queued < 100; ++queued) {feed(block);if (!ota_commit_block(2048)) break;}
+    assert(queued == 50);
+    {std::lock_guard<std::mutex> lock(gate);block_write = false;}changed.notify_all();
+    for (unsigned i = 0; i < 1000; ++i) {
+        {std::lock_guard<std::mutex> lock(gate);if (flash.size() == (queued + 1) * 2048) break;}
+        std::this_thread::sleep_for(1ms);
+    }
+    feed(block);assert(ota_commit_block(2048));
+    assert(ota_finish((queued + 2) * 2048) == ESP_OK);
+    assert(flash.size() == (queued + 2) * 2048);
+    // 中断不能提前释放仍在使用的句柄；新会话等待旧写入退出后再开始。
+    reset();block_write = true;assert(start_session() == ESP_OK);feed(block);assert(ota_commit_block(2048));
+    {std::unique_lock<std::mutex> lock(gate);assert(changed.wait_for(lock, 2s, [] { return entered; }));}
+    auto aborter = std::async(std::launch::async, [] { ota_abort(); });
+    assert(aborter.wait_for(100ms) == std::future_status::ready);aborter.get();
+    assert(!state_is_ota() && abort_calls == 0);
+    auto restart = std::async(std::launch::async, [] { return start_session(); });
+    assert(restart.wait_for(20ms) == std::future_status::timeout);
+    {std::lock_guard<std::mutex> lock(gate);block_write = false;}changed.notify_all();
+    assert(restart.wait_for(2s) == std::future_status::ready && restart.get() == ESP_OK);
+    assert(abort_calls == 1);assert(ota_finish(0) == ESP_ERR_INVALID_SIZE);
+    // 总长错误、未封口尾包、Flash/镜像/分区切换失败均不得报告成功。
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        reset();if (mode == 2) write_rc = ESP_FAIL;
+        if (mode == 3) end_rc = ESP_FAIL;
+        if (mode == 4) boot_rc = ESP_FAIL;
+        assert(start_session() == ESP_OK);feed(tail);
+        if (mode != 1) assert(ota_commit_block(tail.size()));
+        const auto result = ota_finish(mode == 0 ? tail.size() - 1 : tail.size());
+        assert((result == ESP_OK) == (mode == 5));
+        assert(!ota_is_active() && !state_is_ota());
+    }
+}
+
 '''
 relay = (source / "data_relay.cpp").read_text()
 network_init = relay[relay.index('extern "C" bool data_relay_udp_init'):relay.index('extern "C" void data_relay_init')]
@@ -349,4 +287,4 @@ with tempfile.TemporaryDirectory(prefix="ota-test-") as directory:
                     str(test_source), str(source / "ota.cpp"), str(source / "safe_thread.cpp"),
                     str(callback_object), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=20)
-print("OTA 双线程、1/30 队列、排空、非阻塞中断、句柄安全回收、重启等待及 CDC 分流测试通过")
+print("OTA 2048 字节块、尾包封口、重发、满队列、排空、非阻塞中断及 CDC 分流测试通过")

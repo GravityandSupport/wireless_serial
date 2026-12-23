@@ -36,23 +36,25 @@ HID_SUB_WIFI_DEVICE_CONNECTED = 0x02  # 新设备接入 Wi-Fi，数据为 MAC �
 HID_AP_AUTO_CREDENTIALS = 0x00  # 使用设备开机生成的 8 位 SSID 和密码。
 HID_AP_CUSTOM_CREDENTIALS = 0x01  # 使用 ble_ssid / ble_pass 设置的值。
 
-# OTA：先等 READY，每包最多 64 字节；单字节回复 00 前进、01 重发本包。
+# OTA：先等 READY，每块最多 2048 字节；发完用 2010/05 携带长度封口，00 前进、01 重发整块。
 HID_FUNC_OTA = 0x2010  # 双向 OTA 控制与状态。
 HID_SUB_OTA_START = 0x01  # PC→设备：无数据开始；设备→PC：无数据表示准备完成。
 HID_SUB_OTA_FINISH = 0x02  # PC→设备：4 字节大端固件总长度。
-HID_SUB_OTA_STATUS = 0x03  # 设备→PC：逐包回复 1 字节。
+HID_SUB_OTA_STATUS = 0x03  # 设备→PC：逐块回复 1 字节。
 HID_SUB_OTA_FAILED = 0x04  # 设备→PC：无数据的 OTA 失败上报，立即停止上传。
-HID_SUB_OTA_COMPLETE = 0x05  # 设备→PC：无数据表示 OTA 校验和启动分区设置完成。
-OTA_PACKET_SIZE = 64  # 单轮固件数据上限；末包按实际长度发送，不补零。
+HID_SUB_OTA_BLOCK_END = 0x05  # PC→设备：2 字节大端块长度，1..2048；每次重传后也须再次封口。
+HID_SUB_OTA_COMPLETE = 0x05  # 设备→PC：无数据表示 OTA 校验和启动分区设置完成；与封口按方向区分。
+OTA_PACKET_SIZE = 2048  # 单轮确认块上限；USB 自行分包，尾块按实际长度发送，不补零。
 OTA_READY = 0x00  # 分区准备完成，累计长度为零。
-OTA_RECEIVED = 0x00  # 单字节回复：本包成功，可以发送下一包。
-OTA_RETRY = 0x01  # 单字节回复：本包未接收，必须原样重发。
+OTA_RECEIVED = 0x00  # 单字节回复：当前块入队成功，可以发送下一块。
+OTA_RETRY = 0x01  # 单字节回复：当前块未入队，必须原样重发整块。
 OTA_SUCCESS = 0x02  # 全部写入且长度和镜像校验通过，已设置启动分区。
 OTA_FAILED = 0x03  # 本轮失败，停止上传。
 OTA_BUSY = 0x04  # 已有会话，拒绝本次开始。
 OTA_STATUS_TIMEOUT = 45.0  # 首次擦除和每轮确认的有界等待，其他上报不续期。
 OTA_SERIAL_WRITE_TIMEOUT = 5.0  # 一次串口写入有界；异常后不重发，避免重复写入未知前缀。
 OTA_DRAIN_TIMEOUT_MS = 1  # Python hidapi 的 read(..., 0) 无超时；清空旧报告必须传正数。
+OTA_PROGRESS_INTERVAL = 0.15  # 进度最多每 150 ms 刷新，避免逐包 flush 拖慢上传；末包始终显示。
 
 HELP = """命令：
   ble_scan                              启动一次蓝牙扫描
@@ -82,15 +84,17 @@ def build_report(function_code, sub_function_code, data=b""):
     return b"\x00" + frame.ljust(HID_REPORT_SIZE, b"\x00")
 
 
-def send_hid(device, function_code, sub_function_code, data=b""):
+def send_hid(device, function_code, sub_function_code, data=b"", *, log_tx=True):
     """复用发送入口；写入成功只代表已提交，不代表设备业务处理成功。"""
     report = build_report(function_code, sub_function_code, data)
     written = device.write(report)
     if written != len(report):
         raise OSError(f"HID 写入不完整：{written}/{len(report)} 字节")
-    # report[0] 是 HIDAPI Report ID；协议中的长度字段位于 report[6]。
-    frame = report[1:1 + HID_HEADER_SIZE + report[6]]
-    print(f"TX: {frame.hex(' ')}", flush=True)
+    # OTA 上传可关闭发送日志，避免破坏单行进度；默认保留交互命令的 TX，写入错误仍正常抛出。
+    if log_tx:
+        # report[0] 是 HIDAPI Report ID；协议中的长度字段位于 report[6]。
+        frame = report[1:1 + HID_HEADER_SIZE + report[6]]
+        print(f"TX: {frame.hex(' ')}", flush=True)
     return written
 
 
@@ -236,12 +240,13 @@ def ota_write(device, port, image_path):
             else:
                 raise RuntimeError("HID 待收报告过多，请稍后重试 OTA")
             print(f"OTA 开始：{image_path}，{image_size} 字节，CDC={port}", flush=True)
-            send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_START)
+            send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_START, log_tx=False)
             print("OTA：开始命令已提交，等待设备 READY...", flush=True)
             status, received = wait_ota_status(device)
             if status != OTA_READY or received != 0:
                 raise RuntimeError("开始后未收到准备完成状态，停止上传")
             sent = 0
+            last_progress = time.monotonic()
             while sent < image_size:
                 chunk_size = min(OTA_PACKET_SIZE, image_size - sent)
                 chunk = image.read(chunk_size)
@@ -249,10 +254,12 @@ def ota_write(device, port, image_path):
                     raise OSError("上传期间固件文件变短，停止上传")
                 deadline = time.monotonic() + OTA_STATUS_TIMEOUT
                 while True:
-                    # 一次 write 对应一包；短写或异常可能已有前缀到达，不能自动续写或重发。
+                    # 一次 write 对应完整确认块；短写或异常可能已有前缀到达，不能自动续写或重发。
                     written = cdc.write(chunk)
                     if not isinstance(written, int) or written != len(chunk):
                         raise OSError("CDC 写入不完整，停止上传")
+                    # CDC 与 HID 是不同端点；设备按声明长度封口，尾块无需补零。
+                    send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_BLOCK_END, len(chunk).to_bytes(2, "big"), log_tx=False)
                     status, received = wait_ota_status(device, deadline)
                     if received is not None:
                         raise RuntimeError("等待本包确认时收到其他 OTA 状态，停止上传")
@@ -264,11 +271,15 @@ def ota_write(device, port, image_path):
                     if time.monotonic() >= deadline:
                         raise TimeoutError("OTA 当前包重发等待超时")
                 sent += len(chunk)
-                print(f"\rOTA 已确认：{sent}/{image_size} 字节（{sent * 100 // image_size}%）",
-                      flush=True, end="")
+                now = time.monotonic()
+                # 仅限制终端输出，不 sleep、不改变每包确认和重发时序；小文件也必须显示最终进度。
+                if now - last_progress >= OTA_PROGRESS_INTERVAL or sent == image_size:
+                    print(f"\rOTA 已确认：{sent}/{image_size} 字节（{sent * 100 // image_size}%）",
+                          flush=True, end="")
+                    last_progress = now
 
             # 最后一包也确认完毕后才能结束，不依赖 HID 与 CDC 的端点到达顺序。
-            send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_FINISH, image_size.to_bytes(4, "big"))
+            send_hid(device, HID_FUNC_OTA, HID_SUB_OTA_FINISH, image_size.to_bytes(4, "big"), log_tx=False)
             status, received = wait_ota_status(device)
             if status != OTA_SUCCESS or received not in (None, image_size):
                 raise RuntimeError("OTA 完成状态或总长度不匹配")

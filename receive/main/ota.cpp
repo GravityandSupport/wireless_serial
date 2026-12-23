@@ -1,6 +1,8 @@
 #include "ota.h"
 #include <chrono>
 #include <vector>
+#include <mutex>
+#include <condition_variable>
 #include "ThreadSafeBoundedQueue.h"
 #include "safe_thread.h"
 #include "esp_ota_ops.h"
@@ -13,12 +15,10 @@ extern "C" {
 namespace {
 using Packet = std::vector<uint8_t>;
 using PacketQueue = ThreadSafeBoundedQueue<Packet>;
-constexpr size_t OTA_CDC_QUEUE_CAPACITY = 10;
 constexpr size_t OTA_WRITE_QUEUE_CAPACITY = 50;
-static PacketQueue cdc_queue(OTA_CDC_QUEUE_CAPACITY, PacketQueue::FullPolicy::Drop);
 static PacketQueue write_queue(OTA_WRITE_QUEUE_CAPACITY, PacketQueue::FullPolicy::Drop);
+static Packet cdc_data;
 
-SafeThread cdc_receive_thread;
 SafeThread write_thread;
 
 uint32_t written_size = 0;
@@ -35,11 +35,9 @@ void set_ota_state(bool in_progress)
 
 void interrupt_ota()
 {
-    // 先清除系统标志，再关闭队列唤醒阻塞 push；非阻塞请求停止，不能等待当前线程自身。
+    // 先清除系统标志，再关闭写队列；非阻塞请求停止，不能等待当前线程自身。
     set_ota_state(false);
-    cdc_queue.close();
     write_queue.close();
-    cdc_receive_thread.stop(false);
     write_thread.stop(false);
     receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_FAILED, nullptr, 0);
     // 写入线程退出时释放句柄，不能在另一线程仍调用 esp_ota_write 时提前 abort。
@@ -50,30 +48,6 @@ void abort_partition()
     if (write_handle) {
         esp_ota_abort(write_handle);
         write_handle = 0;
-    }
-}
-
-void cdc_receive_task()
-{
-    uint16_t timeout_count = 0;
-    Packet packet;
-    // 正常结束时保留尾包；错误中断则立即退出，不再把未确认的数据交给分区线程。
-    while (cdc_receive_thread.isRunning() || !cdc_queue.empty()) {
-        if (!cdc_queue.timed_pop(packet, 20)) {
-            if (++timeout_count >= 500) {
-                interrupt_ota();
-                break;
-            }
-            continue;
-        }
-        timeout_count = 0;
-
-        if (!write_queue.push(std::move(packet), UINT64_MAX)) {
-            interrupt_ota();
-            break;
-        }
-
-        receiver_usb_ota_pack_status_report(RECEIVER_HID_OTA_RECEIVED);
     }
 }
 
@@ -105,11 +79,12 @@ extern "C" esp_err_t ota_start(void)
         return ESP_ERR_INVALID_STATE;
     }
     // 中断使用非阻塞停止，重新开始前必须在控制线程等待旧线程彻底退出。
-    cdc_queue.close();
     write_queue.close();
-    cdc_receive_thread.stop(true);
     write_thread.stop(true);
     abort_partition();
+
+    cdc_data.clear();
+    cdc_data.reserve(OTA_PACKET_SIZE);
 
     written_size = 0;
     write_handle = 0;
@@ -124,12 +99,9 @@ extern "C" esp_err_t ota_start(void)
         return result;
     }
 
-    cdc_queue.open();
     write_queue.open();
     write_thread.set_callback(partition_write_task);
     write_thread.start("ota_write");
-    cdc_receive_thread.set_callback(cdc_receive_task);
-    cdc_receive_thread.start("ota_cdc_receive");
     return ESP_OK;
 }
 
@@ -140,11 +112,24 @@ extern "C" void ota_abort(void)
 
 extern "C" bool ota_push(const uint8_t *data, size_t length)
 {
-    if (!ota_is_active() || data == nullptr || length == 0 || length > OTA_PACKET_SIZE) {
+    if (data == nullptr || length == 0) {
         return false;
     }
-    // USB 回调不等待空间；拒绝的新数据不覆盖旧数据，也不作为普通中继数据发送。
-    return cdc_queue.push(Packet(data, data + length), 0);
+    cdc_data.insert(cdc_data.end(), data, data + length);
+    return true;
+}
+
+extern "C" bool ota_commit_block(uint32_t length)
+{
+    if (length == 0 || length > OTA_PACKET_SIZE) {
+        cdc_data.clear();
+        return false;
+    }
+
+    const bool accepted = cdc_data.size() == length && write_queue.push(cdc_data, UINT64_MAX);
+    // 失败块未进入写队列，清空后允许主机原样重传；成功块已有独立副本，不会重复入队。
+    cdc_data.clear();
+    return accepted;
 }
 
 extern "C" esp_err_t ota_finish(uint32_t image_size)
@@ -156,7 +141,6 @@ extern "C" esp_err_t ota_finish(uint32_t image_size)
         return ESP_ERR_INVALID_STATE;
     }
 
-    cdc_receive_thread.stop(true);
     write_thread.stop(true);
 
     if (image_size == 0 || written_size != image_size) {
@@ -176,5 +160,5 @@ extern "C" esp_err_t ota_finish(uint32_t image_size)
 
 extern "C" bool ota_is_active(void)
 {
-    return cdc_receive_thread.isRunning() || write_thread.isRunning();
+    return write_thread.isRunning();
 }

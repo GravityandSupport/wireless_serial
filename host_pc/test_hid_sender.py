@@ -67,7 +67,7 @@ class HidProtocolTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_upload(b"x" * 128, ["ready_new", "complete_new"])
         self.last_cdc.write.assert_called_once()
-        self.assertEqual(self.device.write.call_count, 1)
+        self.assertEqual(self.device.write.call_count, 2)
 
     def test_ota_failed_report_wire_and_parser(self):
         report = hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_FAILED)
@@ -79,8 +79,8 @@ class HidProtocolTests(unittest.TestCase):
 
     def test_ota_failure_stops_each_upload_phase(self):
         cases = ((["failed"], 0, 1),
-                 ([(hid.OTA_READY, 0), "failed"], 1, 1),
-                 ([(hid.OTA_READY, 0), (hid.OTA_RECEIVED, None), "failed"], 1, 2))
+                 ([(hid.OTA_READY, 0), "failed"], 1, 2),
+                 ([(hid.OTA_READY, 0), (hid.OTA_RECEIVED, None), "failed"], 1, 3))
         for statuses, cdc_calls, hid_calls in cases:
             with self.subTest(statuses=statuses):
                 self.device.reset_mock()
@@ -93,7 +93,7 @@ class HidProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "失败上报数据长度无效"):
             self.run_upload(b"x" * 64, [(hid.OTA_READY, 0), "bad_failed"])
         self.last_cdc.write.assert_called_once()
-        self.assertEqual(self.device.write.call_count, 1)
+        self.assertEqual(self.device.write.call_count, 2)
 
     def test_ota_write_command_preserves_windows_path(self):
         with patch.object(hid, "ota_write") as upload:
@@ -105,7 +105,7 @@ class HidProtocolTests(unittest.TestCase):
                     hid.execute_command(self.device, "ota_write " + argument)
                 upload.assert_not_called()
 
-    def run_upload(self, payload, statuses, write_limit=64, write_error=None):
+    def run_upload(self, payload, statuses, write_limit=None, write_error=None):
         """设备仅在回复 00 后提交当前包，回复 01 后允许原样重发。"""
         cdc = Mock()
         serial_context = MagicMock()
@@ -116,9 +116,10 @@ class HidProtocolTests(unittest.TestCase):
         pending = b""
         may_send = False
         attempts = []
+        marker_received = False
 
         def read_report(size, timeout):
-            nonlocal pending, may_send
+            nonlocal pending, may_send, marker_received
             self.assertGreater(timeout, 0)
             if timeout == hid.OTA_DRAIN_TIMEOUT_MS:
                 return b""
@@ -137,6 +138,8 @@ class HidProtocolTests(unittest.TestCase):
                 return hid.build_report(hid.HID_FUNC_BLE, hid.HID_SUB_BLE_SCAN, b"\x01")[1:]
             code, received = status
             if received is None:
+                if pending:
+                    self.assertTrue(marker_received, "收到块确认前必须先发送长度封口命令")
                 if code == hid.OTA_RECEIVED:
                     confirmed.extend(pending)
                     pending = b""
@@ -152,7 +155,7 @@ class HidProtocolTests(unittest.TestCase):
             return hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_STATUS, data)[1:]
 
         def write_data(data):
-            nonlocal pending, may_send
+            nonlocal pending, may_send, marker_received
             self.assertTrue(may_send, "未收到允许信号禁止发送")
             expected = payload[len(confirmed):len(confirmed) + hid.OTA_PACKET_SIZE]
             self.assertEqual(bytes(data), expected)
@@ -162,12 +165,19 @@ class HidProtocolTests(unittest.TestCase):
             attempts.append(bytes(data))
             if write_error is not None:
                 raise write_error
-            written = min(len(data), write_limit)
+            marker_received = False
+            written = len(data) if write_limit is None else min(len(data), write_limit)
             pending = bytes(data[:written])
             return written
 
         def write_hid(report):
-            _, sub, _ = hid.parse_report(report[1:])
+            nonlocal marker_received
+            _, sub, data = hid.parse_report(report[1:])
+            if sub == hid.HID_SUB_OTA_BLOCK_END:
+                self.assertTrue(pending)
+                self.assertEqual(len(data), 2)
+                self.assertEqual(int.from_bytes(data, "big"), len(pending))
+                marker_received = True
             if sub == hid.HID_SUB_OTA_FINISH:
                 self.assertEqual(bytes(confirmed), payload, "所有包收到 00 后才能结束")
             return len(report)
@@ -198,6 +208,14 @@ class HidProtocolTests(unittest.TestCase):
             report = hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_STATUS, bytes((status,)))
             self.assertEqual(report, b"\x00" + bytes.fromhex(frame).ljust(64, b"\x00"))
 
+    def test_ota_block_end_wire_bytes(self):
+        for size, wire in ((2048, "aa 55 20 10 05 02 08 00"),
+                           (123, "aa 55 20 10 05 02 00 7b")):
+            with self.subTest(size=size):
+                report = hid.build_report(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_BLOCK_END,
+                                          size.to_bytes(2, "big"))
+                self.assertEqual(report[1:], bytes.fromhex(wire).ljust(64, b"\x00"))
+
     def test_ota_upload_packets_and_other_reports(self):
         payload = bytes(range(256)) * 16 + b"tail\x00\xff"
         statuses = self.success_statuses(len(payload))
@@ -207,26 +225,29 @@ class HidProtocolTests(unittest.TestCase):
         self.assertEqual(b"".join(self.attempts), payload)
         self.assertEqual(factory.call_args.kwargs["write_timeout"], hid.OTA_SERIAL_WRITE_TIMEOUT)
         frames = [hid.parse_report(call.args[0][1:]) for call in self.device.write.call_args_list]
-        self.assertEqual(frames, [(hid.HID_FUNC_OTA, hid.HID_SUB_OTA_START, b""),
-                                 (hid.HID_FUNC_OTA, hid.HID_SUB_OTA_FINISH,
-                                  len(payload).to_bytes(4, "big"))])
+        expected_blocks = [min(hid.OTA_PACKET_SIZE, len(payload) - n)
+                           for n in range(0, len(payload), hid.OTA_PACKET_SIZE)]
+        self.assertEqual([sub for _, sub, _ in frames],
+                         [hid.HID_SUB_OTA_START] + [hid.HID_SUB_OTA_BLOCK_END] * len(expected_blocks) + [hid.HID_SUB_OTA_FINISH])
+        self.assertEqual([int.from_bytes(data, "big") for _, sub, data in frames if sub == hid.HID_SUB_OTA_BLOCK_END], expected_blocks)
+        self.assertEqual(frames[-1][2], len(payload).to_bytes(4, "big"))
         self.assertIn("OTA 上传成功", self.output.getvalue())
         self.assertIn("扫描完成", self.output.getvalue())
 
     def test_ota_upload_short_tail_and_exact_packet(self):
-        for size in (1, 17, 64, 65, 128, 4096):
+        for size in (1, 17, 64, 65, 128, 2047, 2048, 2049, 4096):
             with self.subTest(size=size):
                 self.device.reset_mock()
                 confirmed, _, _ = self.run_upload(b"x" * size, self.success_statuses(size))
                 self.assertEqual(confirmed, b"x" * size)
 
     def test_ota_01_retries_exact_current_packet(self):
-        payload = bytes(range(65))
+        payload = bytes(range(256)) * 8 + b"x"
         self.run_upload(payload, [
             (hid.OTA_READY, 0), (hid.OTA_RETRY, None), (hid.OTA_RETRY, None),
             (hid.OTA_RECEIVED, None), (hid.OTA_RETRY, None),
             (hid.OTA_RECEIVED, None), (hid.OTA_SUCCESS, len(payload))])
-        self.assertEqual(self.attempts, [payload[:64]] * 3 + [payload[64:]] * 2)
+        self.assertEqual(self.attempts, [payload[:2048]] * 3 + [payload[2048:]] * 2)
 
     def test_ota_drain_uses_positive_timeout(self):
         self.run_upload(b"firmware", self.success_statuses(8))
@@ -250,18 +271,18 @@ class HidProtocolTests(unittest.TestCase):
                 with self.assertRaises(error):
                     self.run_upload(b"x" * 128, [(hid.OTA_READY, 0), response])
                 self.last_cdc.write.assert_called_once()
-                self.assertEqual(self.device.write.call_count, 1)
+                self.assertEqual(self.device.write.call_count, 2)
 
     def test_ota_retry_then_timeout_never_advances(self):
         with self.assertRaises(TimeoutError):
             self.run_upload(b"x" * 128, [(hid.OTA_READY, 0), (hid.OTA_RETRY, None), "timeout"])
-        self.assertEqual(self.attempts, [b"x" * 64] * 2)
-        self.assertEqual(self.device.write.call_count, 1)
+        self.assertEqual(self.attempts, [b"x" * 128] * 2)
+        self.assertEqual(self.device.write.call_count, 3)
 
     def test_ota_last_packet_requires_ack(self):
         with self.assertRaises(TimeoutError):
             self.run_upload(b"last", [(hid.OTA_READY, 0), "timeout"])
-        self.assertEqual(self.device.write.call_count, 1)
+        self.assertEqual(self.device.write.call_count, 2)
 
     def test_ota_wrong_final_length_is_rejected(self):
         with self.assertRaises(RuntimeError):

@@ -30,15 +30,17 @@
 #define RECEIVER_HID_SUB_OTA_START 0x01
 /* PC→设备：结束 OTA，4 字节大端固件总长度；等最后一包确认后发送。 */
 #define RECEIVER_HID_SUB_OTA_FINISH 0x02
-/* 设备→PC：逐包回复 1 字节，00 接收成功、01 重发当前包。 */
+/* 设备→PC：逐块回复 1 字节，00 已入写队列、01 重发当前整个块（最多 2048 字节）。 */
 #define RECEIVER_HID_SUB_OTA_STATUS 0x03
 /* 设备→PC：OTA 失败主动上报，无数据；主机必须停止上传，不能当作单包重发。 */
 #define RECEIVER_HID_SUB_OTA_FAILED 0x04
-/* 设备→PC：OTA 校验完成并设置启动分区，无数据。 */
+/* PC→设备：当前块发送完成，数据为 2 字节大端长度（1..2048），设备校验后回复 2010/03。 */
+#define RECEIVER_HID_SUB_OTA_BLOCK_END 0x05
+/* 设备→PC：OTA 校验完成并设置启动分区，无数据；同值子功能码按方向区分。 */
 #define RECEIVER_HID_SUB_OTA_COMPLETE 0x05
 #define RECEIVER_HID_OTA_READY 0x00    /* 准备完成，累计长度为零，主机可发送首包。 */
-#define RECEIVER_HID_OTA_RECEIVED 0x00 /* 1 字节逐包回复：已进入写入队列，可发送下一包。 */
-#define RECEIVER_HID_OTA_RETRY 0x01    /* 1 字节逐包回复：本包未接收，PC 必须原样重发。 */
+#define RECEIVER_HID_OTA_RECEIVED 0x00 /* 1 字节逐块回复：已进入写入队列，可发送下一块。 */
+#define RECEIVER_HID_OTA_RETRY 0x01    /* 1 字节逐块回复：本块未入队，PC 必须原样重发整个块并再次封口。 */
 #define RECEIVER_HID_OTA_SUCCESS 0x02  /* 总长度和镜像校验通过，已设置下次启动分区。 */
 #define RECEIVER_HID_OTA_FAILED 0x03   /* 会话失败，主机停止发送，不自动重发。 */
 #define RECEIVER_HID_OTA_BUSY 0x04     /* 已有会话，拒绝重复开始。 */

@@ -217,11 +217,9 @@ static void cdc_rx(int itf, cdcacm_event_t *event)
     size_t size;
     /* 回调只复制并唤醒任务，不能在 TinyUSB 任务里擦除/写入 Flash 或等待流控。 */
     while (tinyusb_cdcacm_read(itf, buffer, sizeof(buffer), &size) == ESP_OK && size > 0) {
-        // 根据 OTA 两个线程的运行状态分流，不获取系统状态锁。
         if (ota_is_active()) {
             if (!ota_push(buffer, size)) {
-                receiver_usb_ota_pack_status_report(RECEIVER_HID_OTA_RETRY); //发送重发请求。
-                ESP_LOGW(TAG, "OTA CDC 接收队列不可用");
+                ESP_LOGW(TAG, "OTA CDC 接收不可用");
             }
         } else {
             data_relay_cdc_push(buffer, size);

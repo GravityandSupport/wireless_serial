@@ -290,6 +290,16 @@ static void hid_receive_task(void)
                     nullptr, 0);
                 break;
             }
+            case RECEIVER_HID_SUB_OTA_BLOCK_END: {
+                if (data_length != 2 || !ota_is_active()) {
+                    receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_FAILED, nullptr, 0);
+                    break;
+                }
+                // 同一块的尾包也按实际长度封口；只有完整入写队列才回复 00，否则清空后重发整块。
+                const uint16_t block_length = (static_cast<uint16_t>(payload[0]) << 8) | payload[1];
+                receiver_usb_ota_pack_status_report(ota_commit_block(block_length) ? RECEIVER_HID_OTA_RECEIVED : RECEIVER_HID_OTA_RETRY);
+                break;
+            }
             case RECEIVER_HID_SUB_OTA_FINISH: {
                 esp_err_t result = ESP_ERR_INVALID_ARG;
                 if (data_length == 4) {
