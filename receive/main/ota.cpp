@@ -13,8 +13,8 @@ extern "C" {
 namespace {
 using Packet = std::vector<uint8_t>;
 using PacketQueue = ThreadSafeBoundedQueue<Packet>;
-constexpr size_t OTA_CDC_QUEUE_CAPACITY = 1;
-constexpr size_t OTA_WRITE_QUEUE_CAPACITY = 30;
+constexpr size_t OTA_CDC_QUEUE_CAPACITY = 10;
+constexpr size_t OTA_WRITE_QUEUE_CAPACITY = 50;
 static PacketQueue cdc_queue(OTA_CDC_QUEUE_CAPACITY, PacketQueue::FullPolicy::Drop);
 static PacketQueue write_queue(OTA_WRITE_QUEUE_CAPACITY, PacketQueue::FullPolicy::Drop);
 

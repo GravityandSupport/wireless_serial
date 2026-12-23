@@ -299,9 +299,11 @@ static void hid_receive_task(void)
                         (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
                     result = ota_finish(image_size);
                 }
-                receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
-                    result == ESP_OK ? RECEIVER_HID_SUB_OTA_COMPLETE : RECEIVER_HID_SUB_OTA_FAILED,
-                    nullptr, 0);
+                receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, result == ESP_OK ? RECEIVER_HID_SUB_OTA_COMPLETE : RECEIVER_HID_SUB_OTA_FAILED, nullptr, 0);
+                SafeThread::sDelay(3);
+                if (result == ESP_OK){
+                    esp_restart(); // 重启设备
+                }
                 break;
             }
             default:

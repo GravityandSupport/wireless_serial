@@ -272,7 +272,7 @@ def ota_write(device, port, image_path):
             status, received = wait_ota_status(device)
             if status != OTA_SUCCESS or received not in (None, image_size):
                 raise RuntimeError("OTA 完成状态或总长度不匹配")
-            print("\nOTA 上传成功，设备下次重启运行新固件。", flush=True)
+            print("\nOTA 上传成功，设备将自动重启。", flush=True)
 
 
 def parse_address(text):
