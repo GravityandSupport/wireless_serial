@@ -1,4 +1,48 @@
-# Python HID 上位机命令工具
+# Python 串口测试与 HID 上位机工具
+
+## 双串口收发、延时和丢数据测试
+
+安装依赖后，在工程根目录运行（先关闭占用测试串口的工具）：
+
+```powershell
+python -m pip install -r host_pc/requirements.txt
+python host_pc/serial_link_test.py COM10 COM15
+```
+
+第一个参数为串口 A，第二个为串口 B；例如 A 是接收端原生 CDC，B 是发送端 USB-TTL。
+默认 115200、8N1、无流控，先 A→B 再 B→A，各发 100 帧，每帧 256 字节负载，
+每帧 write 后等待 30 ms，发送结束后最多等待 3 秒。打开串口会置位 DTR，并等待 1 秒让
+CDC 参数同步到发送端；需保证链路已经建立，不要同时运行 OTA。正常退出、异常和 Ctrl+C 都会关闭串口。
+
+```powershell
+# 指定帧数、负载长度和波特率
+python host_pc/serial_link_test.py COM10 COM15 --baud 115200 --count 1000 --size 64
+# 只测发送端 TTL → 接收端 CDC
+python host_pc/serial_link_test.py COM10 COM15 --direction b-to-a
+# 连续发送压力测试；较长等待时间给操作系统发送队列留出排空时间
+python host_pc/serial_link_test.py COM10 COM15 --count 1000 --size 256 --interval 0 --timeout 15
+python host_pc/serial_link_test.py --help
+```
+
+统计包括有效帧、未收到或未通过校验帧、CRC/长度错误候选、重复、乱序、异常数据、
+原始读写字节数、净字节缺口，以及整帧延时的 min/avg/P50/P95/max。
+每帧有 22 字节测试头和校验开销，不改变设备协议；串口拆包、合包不影响解析。
+延时从本机调用 write 前计时，到另一串口 read 收齐帧，包含 USB/驱动排队、UART 发送、
+无线转发及 Python 调度，并非纯无线延时；没有有效帧时不计算延时。
+CRC 失败表示候选帧损坏，重新同步后继续统计；超时内未完整校验的帧统一列为缺失或损坏。
+净字节缺口是成功 write 字节数减原始接收字节数（下限 0），不能区分等长错字或丢失与重复抵消，
+不能当作精确的丢字符数。串口 write 超时后实际写出量可能未知，该情况直接报错停止本方向。
+连续发送可能超过设备队列吞吐，超时也可能包括尚在排队的数据，调整间隔和等待时间后可对照复测。
+当前为顺序双向测试，不是同时全双工压力测试；二进制校验要求 8 数据位。
+退出码 0 表示全部通过，1 表示数据测试失败，2 表示参数/串口错误，130 表示用户中止。
+
+无需硬件的脚本回归测试：
+
+```powershell
+python -m unittest discover -s host_pc -p test_serial_link_test.py -v
+```
+
+## HID 工具启动
 
 在工程根目录运行（Python 3.10 或以上）：
 
