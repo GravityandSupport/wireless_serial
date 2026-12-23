@@ -43,6 +43,16 @@
   host_pc/test_hid_sender.py 验证主机线协议。测试按真实 HID START 分支在准备后发布系统 OTA 标志。
   完整协议与接入边界以 docs/usb_hid_protocol.md 为准，主机测试不替代硬件联调。
 
+## 接收端中继 I/O 栈预算
+
+- 当前 data_relay_udp_init 在创建 UDP 接收、CDC 接收和 CDC 发送线程时，将各线程栈下限设为 6144 字节，
+  保留调用方已有更大栈、优先级及亲和性；创建后恢复调用方 pthread 配置，不改全局默认值。
+- 三个 ESP-IDF 原生任务名分别为 receiver_udp、receiver_cdc_rx、receiver_cdc_tx，
+  与 SafeThread 逻辑名区分；配置中途失败先停止已启动线程，再关闭共用 socket。
+- UDP 1024 字节接收区改为线程内一次分配的 vector，不长期占用线程栈。
+  tests/run_receiver_thread_config_test.py 检查栈和任务名配置、保留更大预算、恢复及失败回收；
+  不代表硬件栈峰值已测量，新增 printf 后仍须硬件压力测试。
+
 ## 接收端 CDC 与 UDP 双向转发
 
 - receiver_udp.c 使用两个独立 QueueHandle_t 队列：cdc_to_udp_queue 为 10×64 字节，

@@ -1,6 +1,7 @@
 #include "data_relay.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>

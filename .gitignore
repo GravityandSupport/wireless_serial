@@ -88,6 +88,7 @@ receive/managed_components/*
 
 # 接收端 BLE 接收队列主机回归测试入口。
 !/tests/run_receiver_ble_queue_test.py
+!/tests/run_receiver_thread_config_test.py
 !/tests/run_uart_config_test.py
 
 # 公共 OTA 主机回归测试入口。

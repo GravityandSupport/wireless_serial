@@ -16,6 +16,8 @@
 #include "sdkconfig.h"
 #include "data_relay.h"
 #include "soc/uart_reg.h"
+#include "soc/gpio_reg.h"
+#include "soc/gpio_sig_map.h"
 #include "../../common/ble_config.h"
 
 #define DATA_UART UART_NUM_1

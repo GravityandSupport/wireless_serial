@@ -157,6 +157,12 @@ stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/
 - 本地端口在首次 AP 启动前生成四位数 `1000..9999`；`handle_send_local_endpoint`
   按需生成并复用该值，不在每次下发时改动端口，UDP 模块保持原样。
 
+当前接收端中继 I/O 线程由 data_relay_udp_init 单独配置栈预算：UDP 接收、CDC 接收、
+CDC 发送各至少 6144 字节，原生任务名分别为 receiver_udp、receiver_cdc_rx、receiver_cdc_tx。
+保留调用方更大的预算，创建后恢复调用方配置，不修改全局 pthread 默认值。UDP 1024 字节接收区
+在线程内一次性分配到堆，不长期占用栈；配置失败会停止本轮线程后关闭 socket。
+主机回归 tests/run_receiver_thread_config_test.py 验证配置及回收，不代替硬件栈余量测量。
+
 ## 接收端本机事件分发
 
 - BLE 扫描、指定地址连接、UDP 启动和本地端点下发统一调用

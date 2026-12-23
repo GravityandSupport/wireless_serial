@@ -41,6 +41,8 @@ ThreadSafeBoundedQueue<std::vector<uint8_t>> cdc_data_queue(
 // 队列保存 UDP 接收数据及本地待发给主机的数据；网络收包上限保持 1024 字节。
 constexpr size_t UDP_DATA_QUEUE_CAPACITY = 15;
 constexpr size_t UDP_DATA_MAX_SIZE = 1024;
+// POSIX socket/select、USB 和调试打印会叠加调用栈；只提高中继 I/O 线程的创建预算。
+constexpr size_t RELAY_IO_STACK_SIZE = 6144;
 ThreadSafeBoundedQueue<std::vector<uint8_t>> udp_data_queue(
     UDP_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
@@ -424,7 +426,8 @@ static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_por
 
 static void udp_receive_task(int sockfd)
 {
-    uint8_t buffer[UDP_DATA_MAX_SIZE];
+    // 固定容量仅分配一次，避免 1024 字节接收区长期占用 pthread 栈。
+    std::vector<uint8_t> buffer(UDP_DATA_MAX_SIZE);
     while (udp_receive_thread.isRunning()) {
         // select 会修改集合和超时值，每次等待前必须重新设置。
         fd_set read_fds;
@@ -442,7 +445,7 @@ static void udp_receive_task(int sockfd)
             continue;
         }
 
-        const ssize_t received = recvfrom(sockfd, buffer, sizeof(buffer), 0, nullptr, nullptr);
+        const ssize_t received = recvfrom(sockfd, buffer.data(), buffer.size(), 0, nullptr, nullptr);
         if (received < 0) {
             // 非阻塞 socket 在就绪状态变化时可能返回 EAGAIN，不作为有效数据入队。
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -455,7 +458,7 @@ static void udp_receive_task(int sockfd)
         }
 
         // 队列复制整包数据；满时丢新包，不覆盖旧数据，也不等待消费者腾出空间。
-        data_relay_udp_push(buffer, static_cast<size_t>(received));
+        data_relay_udp_push(buffer.data(), static_cast<size_t>(received));
     }
 }
 
@@ -835,6 +838,15 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
         return false;
     }
 
+    esp_pthread_cfg_t previous_config;
+    esp_err_t config_result = esp_pthread_get_cfg(&previous_config);
+    if (config_result == ESP_ERR_NOT_FOUND) {
+        previous_config = esp_pthread_get_default_config();
+    } else if (config_result != ESP_OK) {
+        ESP_LOGE("data_relay", "Cannot read I/O thread configuration: %s", esp_err_to_name(config_result));
+        return false;
+    }
+
     cdc_receive_thread.stop(true);
     udp_receive_thread.stop(true);
     cdc_send_thread.stop(true);
@@ -854,12 +866,38 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     udp_receive_thread.set_callback(udp_receive_task, sockfd);
     cdc_send_thread.set_callback(cdc_send_task);
     
-    udp_receive_thread.start("udp_receive");
-    cdc_receive_thread.start("cdc_receive");
-    cdc_send_thread.start("cdc_send");
+    // SafeThread 的逻辑名不会设置 ESP-IDF 原生任务名，因此逐个配置创建参数。
+    // 保留调用方已有的更大栈、优先级和亲和性；创建结束后必须恢复，不能影响其他线程。
+    esp_pthread_cfg_t io_config = previous_config;
+    if (io_config.stack_size < RELAY_IO_STACK_SIZE) io_config.stack_size = RELAY_IO_STACK_SIZE;
+    io_config.thread_name = "receiver_udp";
+    config_result = esp_pthread_set_cfg(&io_config);
+    if (config_result == ESP_OK) udp_receive_thread.start("udp_receive");
+    if (config_result == ESP_OK) {
+        io_config.thread_name = "receiver_cdc_rx";
+        config_result = esp_pthread_set_cfg(&io_config);
+        if (config_result == ESP_OK) cdc_receive_thread.start("cdc_receive");
+    }
+    if (config_result == ESP_OK) {
+        io_config.thread_name = "receiver_cdc_tx";
+        config_result = esp_pthread_set_cfg(&io_config);
+        if (config_result == ESP_OK) cdc_send_thread.start("cdc_send");
+    }
+    const esp_err_t restore_result = esp_pthread_set_cfg(&previous_config);
+    if (config_result != ESP_OK || restore_result != ESP_OK) {
+        // 中途配置失败时先等待本轮已启动线程退出，再关闭它们共用的 socket。
+        cdc_receive_thread.stop(true);
+        udp_receive_thread.stop(true);
+        cdc_send_thread.stop(true);
+        close(sockfd);
+        sockfd = -1;
+        ESP_LOGE("data_relay", "I/O thread setup failed: %s; restore=%s",
+                 esp_err_to_name(config_result), esp_err_to_name(restore_result));
+        return false;
+    }
 
-    ESP_LOGI("data_relay", "Data relay initialized; local=%s:%u remote=%s:%u",
-             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port);
+    ESP_LOGI("data_relay", "Data relay initialized; local=%s:%u remote=%s:%u io_stack=%u",
+             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port, (unsigned)io_config.stack_size);
 
     return true;
 }
