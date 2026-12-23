@@ -86,8 +86,9 @@
   读取当前 AP 实际配置，再调用 `send_wifi_credentials` 下发；不使用待应用的自定义值。
   自动凭据开机各生成 8 位可见 ASCII（`!`..`~`），
   与自定义值分开保存；`use_custom_wifi_credentials` 默认为 false。
-- PC 新命令 `ble_ap_default 0/1`、`ble_ssid <文本>`、`ble_pass <文本>` 使用
-  `0x2002/0x01`、`0x2002/0x02`、`0x2002/0x03`，只更新配置，下一次 AP 事件生效。
+- PC 命令 `ble_ap_default 0/1` 用 `0x2002/0x01`；`ble_wifi <ssid> <pass>` 先校验两项，
+  再按 `0x2002/0x02`、`0x2002/0x03` 依次发送 SSID、密码。旧 ble_ssid/ble_pass 已移除；
+  含空格使用引号，空密码用双引号空字符串，# 和反斜杠保留原字符。三个配置子命令保存后解锁投递 RECEIVER_EVENT_WIFI_AP：模式仅变化时投递，SSID 保持有效更新即投递，密码仅自定义模式投递；自动模式仍保存密码。事件线程重启 AP，无效参数不投递。
   SSID 1..32 字节，密码空或 8..58 字节；本地端口首次 AP 启动时随机生成四位数并复用。
 - 用户要求持续记录并扩充设备与 PC 的自定义 HID 协议。
 - 协议表及待明确事项以 `docs/usb_hid_protocol.md` 为准；变更相关代码时同步维护。
@@ -105,10 +106,10 @@
   声明在对应头文件。`ESP_OK` 只表示已提交 USB 协议栈。
 - 主功能码和子功能码统一在 `receiver_usb.h` 中用宏定义，按“主功能码 + 其所属子功能码”
   连续分组排列；收发代码使用这些宏。
-- USB HID 接收使用 `receiver_usb.c` 中的 `hid_receive_data` 环形缓冲，数量由
-  `HID_RECEIVE_DATA_COUNT` 定义（当前 6）；写入前检查 `use`，满时丢弃新报告。
-  回调复制后通过任务通知唤醒 `hid_receive_task`；任务校验帧后按主功能码、子功能码
-  嵌套 switch 分发。用户要求命令逻辑集中在任务分支内，暂不拆成多个处理函数。
+- USB HID 回调通过 data_relay_hid_push 复制报告入中继队列（当前容量 10，满时丢新报告）。
+  receiver_usb.c 不再维护环形 HID 缓冲或 hid_receive_task；data_relay.cpp 的现有 HID SafeThread
+  校验帧后按主功能码、子功能码嵌套 switch，集中处理 BLE、Wi-Fi 配置和 OTA。
+  data_relay_init 在 USB 初始化前启动消费者，Wi-Fi 分支持锁更新状态、解锁后投递 AP 重启事件，不在 HID 线程直接执行网络启停。
 - PC 端 `host_pc/hid_sender.py` 为交互式 HID 工具，无周期测试发送。命令为
   `ble_scan`、`ble_connect <十六进制原始地址字节>`、`help`、`quit/exit`。
   收发复用 `build_report`、`send_hid`、`parse_report`，接收分支集中在

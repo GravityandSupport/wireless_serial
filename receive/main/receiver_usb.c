@@ -1,8 +1,5 @@
 #include "receiver_usb.h"
 #include <string.h>
-#include <sys/lock.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "esp_log.h"
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
@@ -12,21 +9,6 @@
 #include "ota.h"
 
 static const char *TAG = "receiver_usb";
-#define HID_RECEIVE_DATA_COUNT 6
-
-typedef struct hid_receive_data_context {
-    uint8_t data[RECEIVER_HID_REPORT_SIZE]; /* 本次接收到的数据。 */
-    uint8_t length; /* 实际收到的字节数，不能使用补零后的容量判断帧完整性。 */
-    uint8_t use; /* 0：空闲；1：存有尚未取走的数据；由 hid_receive_lock 保护。 */
-} hid_receive_data_context;
-
-static hid_receive_data_context hid_receive_data[HID_RECEIVE_DATA_COUNT];
-static size_t hid_write_index;
-static size_t hid_read_index;
-static portMUX_TYPE hid_receive_lock = portMUX_INITIALIZER_UNLOCKED;
-static TaskHandle_t hid_receive_task_handle;
-static _lock_t hid_send_lock;
-
 bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length)
 {
@@ -49,98 +31,6 @@ bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
         sent = tud_hid_report(0, report, sizeof(report));
     }
     return sent;
-}
-
-static void hid_receive_task(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        for (;;) {
-            uint8_t report[RECEIVER_HID_REPORT_SIZE];
-            uint8_t length;
-            portENTER_CRITICAL(&hid_receive_lock);
-            hid_receive_data_context *entry = &hid_receive_data[hid_read_index];
-            if (entry->use == 0) {
-                portEXIT_CRITICAL(&hid_receive_lock);
-                break;
-            }
-            length = entry->length;
-            memcpy(report, entry->data, length);
-            /* 先复制到任务本地，再释放槽位，后续处理不占用临界区。 */
-            entry->use = 0;
-            hid_read_index = (hid_read_index + 1) % HID_RECEIVE_DATA_COUNT;
-            portEXIT_CRITICAL(&hid_receive_lock);
-
-            if (length < RECEIVER_HID_HEADER_SIZE || report[0] != 0xAA || report[1] != 0x55) {
-                ESP_LOGW(TAG, "Invalid HID frame header; length=%u", (unsigned)length);
-                continue;
-            }
-            uint16_t function_code = ((uint16_t)report[2] << 8) | report[3];
-            uint8_t sub_function_code = report[4];
-            uint8_t data_length = report[5];
-            const uint8_t *data = report + RECEIVER_HID_HEADER_SIZE;
-            if (data_length > length - RECEIVER_HID_HEADER_SIZE) {
-                ESP_LOGW(TAG, "Incomplete HID frame; length=%u data_length=%u",
-                         (unsigned)length, (unsigned)data_length);
-                continue;
-            }
-
-            switch (function_code) {
-            case RECEIVER_HID_FUNC_WIFI:
-                switch (sub_function_code) {
-                case RECEIVER_HID_SUB_WIFI_AP_DEFAULT: {
-                    if (data_length != 1 ||
-                        (data[0] != RECEIVER_HID_AP_AUTO_CREDENTIALS &&
-                         data[0] != RECEIVER_HID_AP_CUSTOM_CREDENTIALS)) {
-                        ESP_LOGW(TAG, "AP credential mode requires one byte: 00 or 01");
-                        break;
-                    }
-                    system_state_lock();
-                    system_state_get()->use_custom_wifi_credentials =
-                        data[0] == RECEIVER_HID_AP_CUSTOM_CREDENTIALS;
-                    system_state_unlock();
-                    /* 只更新下一次 AP 启动的模式，不在 HID 接收任务中执行 Wi-Fi 启停。 */
-                    break;
-                }
-                case RECEIVER_HID_SUB_WIFI_SET_SSID: {
-                    if (data_length == 0 || data_length > WIFI_SSID_MAX ||
-                        memchr(data, '\0', data_length) != NULL) {
-                        ESP_LOGW(TAG, "Invalid AP SSID length or embedded NUL");
-                        break;
-                    }
-                    system_state_lock();
-                    system_state_t *state = system_state_get();
-                    memcpy(state->ssid, data, data_length);
-                    state->ssid[data_length] = '\0';
-                    system_state_unlock();
-                    break;
-                }
-                case RECEIVER_HID_SUB_WIFI_SET_PASS: {
-                    if ((data_length != 0 && (data_length < 8 || data_length > RECEIVER_HID_MAX_DATA_SIZE)) ||
-                        memchr(data, '\0', data_length) != NULL) {
-                        ESP_LOGW(TAG, "Invalid AP password length or embedded NUL");
-                        break;
-                    }
-                    system_state_lock();
-                    system_state_t *state = system_state_get();
-                    /* 清除旧密码尾部；允许零长度配置，表示开放 AP。 */
-                    memset(state->pass, 0, sizeof(state->pass));
-                    memcpy(state->pass, data, data_length);
-                    system_state_unlock();
-                    break;
-                }
-                default:
-                    ESP_LOGW(TAG, "Unknown AP configuration sub-function: 0x%02X", (unsigned)sub_function_code);
-                    break;
-                }
-                break;
-            default:
-                ESP_LOGW(TAG, "Unknown HID command; function=0x%04X", (unsigned)function_code);
-                break;
-            }
-        }
-    }
 }
 
 /* Vendor page 0xFF00, usage 1; 64-byte input/output, no Report ID.
@@ -302,14 +192,7 @@ static void on_line_coding_changed(int itf, cdcacm_event_t *event)
 
 esp_err_t receiver_usb_init(void)
 {
-    /* 必须在安装 USB 驱动前创建任务，确保首个 OUT 报告也能被通知处理。 */
-    if (hid_receive_task_handle != NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (xTaskCreate(hid_receive_task, "hid_receive", 4096, NULL, 5,
-                    &hid_receive_task_handle) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
+    /* HID 消费线程已由 data_relay_init 启动，USB 回调只复制入中继队列。 */
     const tinyusb_config_t config = {
         .device_descriptor = NULL,
         .string_descriptor = strings,
@@ -319,8 +202,6 @@ esp_err_t receiver_usb_init(void)
     };
     esp_err_t ret = tinyusb_driver_install(&config);
     if (ret != ESP_OK) {
-        vTaskDelete(hid_receive_task_handle);
-        hid_receive_task_handle = NULL;
         return ret;
     }
     const tinyusb_config_cdcacm_t cdc = {

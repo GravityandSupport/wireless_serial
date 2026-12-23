@@ -45,7 +45,7 @@ ThreadSafeBoundedQueue<std::vector<uint8_t>> udp_data_queue(
     UDP_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
 
-// HID 队列保留 6 条报告，每条最多 64 字节；队列满时丢弃新数据。
+// HID 队列保留 10 条报告，每条最多 64 字节；队列满时丢弃新数据。
 constexpr size_t HID_DATA_QUEUE_CAPACITY = 10;
 ThreadSafeBoundedQueue<std::vector<uint8_t>> hid_data_queue(
     HID_DATA_QUEUE_CAPACITY,
@@ -273,6 +273,63 @@ static void hid_receive_task(void)
                 break;
             }
             default:
+                break;
+            }
+            break;
+        case RECEIVER_HID_FUNC_WIFI:
+            switch (sub_function_code) {
+            case RECEIVER_HID_SUB_WIFI_AP_DEFAULT: {
+                if (data_length != 1 || (payload[0] != RECEIVER_HID_AP_AUTO_CREDENTIALS && payload[0] != RECEIVER_HID_AP_CUSTOM_CREDENTIALS)) {
+                    ESP_LOGW("data_relay", "AP credential mode requires one byte: 00 or 01");
+                    break;
+                }
+                system_state_lock();
+                system_state_t *state = system_state_get();
+                const bool use_custom_credentials = payload[0] == RECEIVER_HID_AP_CUSTOM_CREDENTIALS;
+                const bool mode_changed = state->use_custom_wifi_credentials != use_custom_credentials;
+                state->use_custom_wifi_credentials = use_custom_credentials;
+                system_state_unlock();
+                // 重复设置同一模式不重启；比较和更新在同一锁内完成，事件仍在解锁后投递。
+                if (mode_changed && !data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+                    ESP_LOGW("data_relay", "AP mode updated, but restart event queue full");
+                }
+                break;
+            }
+            case RECEIVER_HID_SUB_WIFI_SET_SSID: {
+                if (data_length == 0 || data_length > WIFI_SSID_MAX || std::memchr(payload, '\0', data_length) != NULL) {
+                    ESP_LOGW("data_relay", "Invalid AP SSID length or embedded NUL");
+                    break;
+                }
+                system_state_lock();
+                system_state_t *state = system_state_get();
+                std::memcpy(state->ssid, payload, data_length);
+                state->ssid[data_length] = '\0';
+                system_state_unlock();
+                if (!data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+                    ESP_LOGW("data_relay", "SSID updated, but AP restart event queue full");
+                }
+                break;
+            }
+            case RECEIVER_HID_SUB_WIFI_SET_PASS: {
+                if ((data_length != 0 && (data_length < 8 || data_length > RECEIVER_HID_MAX_DATA_SIZE)) || std::memchr(payload, '\0', data_length) != NULL) {
+                    ESP_LOGW("data_relay", "Invalid AP password length or embedded NUL");
+                    break;
+                }
+                system_state_lock();
+                system_state_t *state = system_state_get();
+                /* 清除旧密码尾部；允许零长度配置，表示开放 AP。 */
+                std::memset(state->pass, 0, sizeof(state->pass));
+                std::memcpy(state->pass, payload, data_length);
+                // 自动模式也保存自定义密码，但仅自定义模式下需要立即应用；不能在解锁后读取 state。
+                const bool restart_ap = state->use_custom_wifi_credentials;
+                system_state_unlock();
+                if (restart_ap && !data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+                    ESP_LOGW("data_relay", "Password updated, but AP restart event queue full");
+                }
+                break;
+            }
+            default:
+                ESP_LOGW("data_relay", "Unknown AP configuration sub-function: 0x%02X", (unsigned)sub_function_code);
                 break;
             }
             break;

@@ -23,7 +23,11 @@ cdc_callback=usb[usb.index('static void on_line_coding_changed'):usb.index('esp_
 assert 'case RECEIVER_EVENT_SEND_UART_CONFIG:' in relay
 assert 'if (!receiver_send_uart_config())' in relay
 assert 'case RECEIVER_EVENT_START_BLE_RECEIVE:\n            handle_start_ble_receive();' in relay
+wifi_case=relay[relay.index('        case RECEIVER_HID_FUNC_WIFI:'):relay.index('        case RECEIVER_HID_FUNC_OTA:')]
+assert 'hid_receive_task' not in usb
+assert 'HID_RECEIVE_DATA_COUNT' not in usb
 headers={
+'freertos/FreeRTOS.h':'#pragma once\n',
 'esp_err.h':'#pragma once\ntypedef int esp_err_t;\n',
 'esp_log.h':'#pragma once\n#define ESP_LOGI(...) ((void)0)\n#define ESP_LOGW(...) ((void)0)\n#define ESP_LOGE(...) ((void)0)\n#define ESP_LOG_BUFFER_HEX_LEVEL(...) ((void)0)\n',
 'nimble/ble.h':'#pragma once\n#include <stdint.h>\ntypedef struct { uint8_t type; uint8_t val[6]; } ble_addr_t;\n',
@@ -71,6 +75,7 @@ harness=r'''
 #include "receiver_send.h"
 #include "data_relay.h"
 #include "receiver_def.h"
+#include "receiver_usb.h"
 #include "system_state.h"
 #include "esp_log.h"
 static system_state_t state;
@@ -88,8 +93,6 @@ extern "C" void system_state_lock(){state_mutex.lock();}
 extern "C" void system_state_unlock(){state_mutex.unlock();}
 extern "C" system_state_t *system_state_get(){return &state;}
 extern "C" bool data_relay_event_push(uint8_t event){if(event==RECEIVER_EVENT_START_UDP){++udp_events;}else{posted_events.push_back(event);}return true;}
-#define RECEIVER_HID_CONNECT_SUCCESS 0
-#define RECEIVER_HID_CONNECT_FAILED 1
 #define BLE_ERR_REM_USER_CONN_TERM 19
 static void send_connection_status(uint8_t status){last_status=status;}
 static int ble_gap_terminate(uint16_t,uint8_t){++terminated;return 0;}
@@ -126,7 +129,40 @@ static bool wait_port(uint16_t port){
  }
  return false;
 }
+static void apply_wifi_command(uint8_t sub_function_code,const std::vector<uint8_t> &body){
+ uint8_t empty=0;
+ const uint8_t data_length=(uint8_t)body.size();
+ const uint8_t *payload=body.empty()?&empty:body.data();
+ switch(RECEIVER_HID_FUNC_WIFI){
+'''+wifi_case+r'''
+ }
+}
 int main(){
+ // 使用真实中继分支：模式变化才重启，自动模式只保存密码，自定义模式应用密码。
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{1});assert(state.use_custom_wifi_credentials);
+ assert(posted_events.size()==1);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{1});assert(posted_events.size()==1);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{2});assert(state.use_custom_wifi_credentials);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{0});assert(!state.use_custom_wifi_credentials);
+ assert(posted_events.size()==2);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{0});assert(posted_events.size()==2);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_SSID,{'m','y','_','a','p'});assert(!strcmp(state.ssid,"my_ap"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_SSID,{});assert(!strcmp(state.ssid,"my_ap"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_SSID,std::vector<uint8_t>(33,'x'));assert(!strcmp(state.ssid,"my_ap"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_SSID,{'a',0,'b'});assert(!strcmp(state.ssid,"my_ap"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{'1','2','3','4','5','6','7','8'});assert(!strcmp(state.pass,"12345678"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{'s','h','o','r','t'});assert(!strcmp(state.pass,"12345678"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,std::vector<uint8_t>(59,'x'));assert(!strcmp(state.pass,"12345678"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{'1','2','3',0,'5','6','7','8'});assert(!strcmp(state.pass,"12345678"));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{});assert(state.pass[0]==0 && state.pass[7]==0);
+ assert(posted_events==std::vector<uint8_t>(3,RECEIVER_EVENT_WIFI_AP));
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{1});assert(posted_events.size()==4);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{'1','2','3','4','5','6','7','8'});
+ assert(!strcmp(state.pass,"12345678") && posted_events.size()==5);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{});
+ assert(state.pass[0]==0 && posted_events.size()==6);
+ posted_events.clear();
+
  // 直接运行迁移后的生产写入函数，确认帧头、长度和二进制数据不变。
  state.ble_config_handle=41;
  const uint8_t outgoing[]={192,168,4,2};

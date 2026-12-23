@@ -330,32 +330,40 @@ class HidProtocolTests(unittest.TestCase):
 
     def test_ap_configuration_wire_bytes(self):
         cases = (
-            ("ble_ap_default 0", "aa 55 20 02 01 01 00"),
-            ("ble_ap_default 1", "aa 55 20 02 01 01 01"),
-            ("ble_ssid my_ap", "aa 55 20 02 02 05 6d 79 5f 61 70"),
-            ("ble_pass Abc12!@#", "aa 55 20 02 03 08 41 62 63 31 32 21 40 23"),
-            ("ble_pass", "aa 55 20 02 03 00"),
+            ("ble_ap_default 0", ["aa 55 20 02 01 01 00"]),
+            ("ble_ap_default 1", ["aa 55 20 02 01 01 01"]),
+            ("ble_wifi my_ap Abc12!@#", ["aa 55 20 02 02 05 6d 79 5f 61 70",
+                                           "aa 55 20 02 03 08 41 62 63 31 32 21 40 23"]),
+            ('ble_wifi my_ap ""', ["aa 55 20 02 02 05 6d 79 5f 61 70", "aa 55 20 02 03 00"]),
         )
-        for command, frame in cases:
+        for command, frames in cases:
             with self.subTest(command=command):
+                self.device.write.reset_mock()
                 hid.execute_command(self.device, command)
-                expected = bytes.fromhex(frame)
-                self.assertEqual(self.device.write.call_args.args[0],
-                                 b"\x00" + expected.ljust(64, b"\x00"))
+                self.assertEqual([call.args[0] for call in self.device.write.call_args_list],
+                                 [b"\x00" + bytes.fromhex(frame).ljust(64, b"\x00") for frame in frames])
 
     def test_ap_configuration_counts_utf8_bytes(self):
-        hid.execute_command(self.device, "ble_ssid 测试AP")
-        report = self.device.write.call_args.args[0]
+        hid.execute_command(self.device, "ble_wifi 测试AP " + "a" * 58)
+        ssid_report, pass_report = [call.args[0] for call in self.device.write.call_args_list]
         data = "测试AP".encode("utf-8")
-        self.assertEqual(report[6], len(data))
-        self.assertEqual(report[7:7 + len(data)], data)
-        hid.execute_command(self.device, "ble_pass " + "a" * 58)
-        self.assertEqual(self.device.write.call_args.args[0][6], 58)
+        self.assertEqual(ssid_report[6], len(data))
+        self.assertEqual(ssid_report[7:7 + len(data)], data)
+        self.assertEqual(pass_report[6], 58)
+
+    def test_wifi_quoted_spaces_and_literal_characters(self):
+        hid.execute_command(self.device, r'ble_wifi "my ap" "a#b\c def"')
+        frames = [hid.parse_report(call.args[0][1:]) for call in self.device.write.call_args_list]
+        self.assertEqual(frames, [(hid.HID_FUNC_WIFI, hid.HID_SUB_WIFI_SET_SSID, b"my ap"),
+                                 (hid.HID_FUNC_WIFI, hid.HID_SUB_WIFI_SET_PASS, b"a#b\\c def")])
 
     def test_invalid_ap_configuration_does_not_write(self):
-        for command in ("ble_ap_default", "ble_ap_default 2", "ble_ap_default 01", "ble_ssid",
-                        "ble_ssid " + "测" * 11, "ble_pass short", "ble_pass " + "x" * 59,
-                        "ble_ssid a\x00b", "ble_pass abcd\x00efgh"):
+        for command in ("ble_ap_default", "ble_ap_default 2", "ble_ap_default 01",
+                        "ble_ssid my_ap", "ble_pass Abc12!@#", "ble_wifi", "ble_wifi ssid",
+                        'ble_wifi "" 12345678', 'ble_wifi "unclosed 12345678',
+                        "ble_wifi ssid 12345678 extra", "ble_wifi " + "测" * 11 + " 12345678",
+                        "ble_wifi ssid short", "ble_wifi ssid " + "x" * 59,
+                        "ble_wifi a\x00b 12345678", "ble_wifi ssid abcd\x00efgh"):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 hid.execute_command(self.device, command)
         self.device.write.assert_not_called()

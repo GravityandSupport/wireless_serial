@@ -4,6 +4,7 @@ import argparse
 import os
 import queue
 import re
+import shlex
 import sys
 import threading
 import time
@@ -34,7 +35,7 @@ HID_SUB_WIFI_SET_PASS = 0x03  # PC→设备：空密码或 8..58 字节，不包
 HID_SUB_WIFI_AP_STARTED = 0x01  # AP 启动成功，无数据内容。
 HID_SUB_WIFI_DEVICE_CONNECTED = 0x02  # 新设备接入 Wi-Fi，数据为 MAC 地址。
 HID_AP_AUTO_CREDENTIALS = 0x00  # 使用设备开机生成的 8 位 SSID 和密码。
-HID_AP_CUSTOM_CREDENTIALS = 0x01  # 使用 ble_ssid / ble_pass 设置的值。
+HID_AP_CUSTOM_CREDENTIALS = 0x01  # 使用 ble_wifi 设置的 SSID 和密码。
 
 # OTA：先等 READY，每块最多 2048 字节；发完用 2010/05 携带长度封口，00 前进、01 重发整块。
 HID_FUNC_OTA = 0x2010  # 双向 OTA 控制与状态。
@@ -61,9 +62,8 @@ HELP = """命令：
   ble_connect TT:AA:BB:CC:DD:EE:FF      按输入顺序发送原始十六进制地址字节
               TTAABBCCDDEEFF            TT表示地址类型(公开/隐藏)
               TT AA BB CC DD EE FF
-  ble_ap_default 0/1                     0 自动凭据；1 自定义凭据，下次 AP 事件生效
-  ble_ssid xxxx                          设置 SSID（UTF-8，1..32 字节）
-  ble_pass xxxx                          设置密码（8..58 字节）；不带参数设置为空
+  ble_ap_default 0/1                     0 自动凭据；1 自定义凭据，模式变化后触发 AP 重启
+  ble_wifi <ssid> <pass>                 依次设置 SSID、密码；含空格用引号，空密码用 ""
   ota_start                             开始 OTA，等待设备 READY 后逐包确认发送 CDC
   ota_finish <固件字节数>                 CDC 文件发送完后提交总长度，设备校验成功后设置启动分区
   ota_write <串口号> <xxx.bin>            自动开始、逐包确认发送固件并结束校验，路径可加双引号
@@ -316,20 +316,25 @@ def execute_command(device, line):
         if argument not in modes:
             raise ValueError("用法：ble_ap_default 0/1")
         send_hid(device, HID_FUNC_WIFI, HID_SUB_WIFI_AP_DEFAULT, bytes((modes[argument],)))
-    elif command in ("ble_ssid", "ble_pass"):
-        # Wi-Fi 和 HID 均按字节计长，不能按 Python 字符数校验；拒绝嵌入 NUL。
-        data = argument.encode("utf-8")
-        if b"\x00" in data:
+    elif command == "ble_wifi":
+        # 两个参数支持带引号的空格及空密码；# 和反斜杠属于凭据内容，不作为注释或转义处理。
+        lexer = shlex.shlex(argument, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        lexer.escape = ""
+        credentials = list(lexer)
+        if len(credentials) != 2:
+            raise ValueError('用法：ble_wifi <ssid> <pass>，含空格使用引号，空密码使用 ""')
+        ssid, password = (value.encode("utf-8") for value in credentials)
+        # 先完整校验两项，避免密码无效时已经发出 SSID；长度按 UTF-8 字节而非字符数计算。
+        if b"\x00" in ssid or b"\x00" in password:
             raise ValueError("SSID/密码不能包含 NUL")
-        if command == "ble_ssid":
-            if not 1 <= len(data) <= 32:
-                raise ValueError("SSID 必须为 1..32 个 UTF-8 字节")
-            sub_function = HID_SUB_WIFI_SET_SSID
-        else:
-            if data and not 8 <= len(data) <= HID_MAX_DATA_SIZE:
-                raise ValueError("密码须为空或 8..58 个 UTF-8 字节（单帧限制）")
-            sub_function = HID_SUB_WIFI_SET_PASS
-        send_hid(device, HID_FUNC_WIFI, sub_function, data)
+        if not 1 <= len(ssid) <= 32:
+            raise ValueError("SSID 必须为 1..32 个 UTF-8 字节")
+        if password and not 8 <= len(password) <= HID_MAX_DATA_SIZE:
+            raise ValueError("密码须为空或 8..58 个 UTF-8 字节（单帧限制）")
+        send_hid(device, HID_FUNC_WIFI, HID_SUB_WIFI_SET_SSID, ssid)
+        send_hid(device, HID_FUNC_WIFI, HID_SUB_WIFI_SET_PASS, password)
     elif command == "ota_write":
         # 只分离串口号与剩余路径，保留 Windows 反斜杠及路径内的空格。
         upload_args = argument.split(maxsplit=1)
