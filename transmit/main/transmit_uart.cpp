@@ -167,6 +167,10 @@ esp_err_t transmit_uart_init(void)
     };
     esp_err_t err = uart_param_config(DATA_UART, &config);
     if (err != ESP_OK) return err;
+    // 透传必须显式关闭硬件内部回环：TX 不得直接进入 RX，接收应来自配置的外部 RX 引脚。
+    // 官方 select 示例会开启此模式，不能依赖外设旧状态或复位路径替我们清除。
+    err = uart_set_loop_back(DATA_UART, false);
+    if (err != ESP_OK) return err;
     err = uart_set_pin(DATA_UART, CONFIG_TRANSMIT_UART_TX_GPIO, CONFIG_TRANSMIT_UART_RX_GPIO,
                        UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) return err;
