@@ -1,5 +1,6 @@
 #pragma once
-#include <thread>
+#include <pthread.h>
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <condition_variable>
@@ -16,10 +17,8 @@ private:
     std::mutex mtx_;
     std::condition_variable cv_;
     State state_{State::Stopped};       // 唯一状态源，mtx_ 保护
-    std::thread thread_;
-#if defined(__linux__)
-    std::thread::id thread_id_;
-#endif
+    pthread_t thread_{};
+    bool thread_joinable_{false};
     bool joining_{false};
 
     ThreadCallback callback_;
@@ -28,7 +27,8 @@ private:
     void eventLoop();
 
 public:
-    void start(const std::string& name = "default", bool wait = true);
+    // 栈大小单位为字节；0 不设置，沿用平台或调用方的默认线程配置。
+    void start(const std::string& name = "default", bool wait = true, std::size_t stack_size = 0);
     void stop(bool wait = true);
     void suspend();
     void resume();

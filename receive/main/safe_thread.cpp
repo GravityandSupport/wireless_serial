@@ -1,7 +1,7 @@
 #include "safe_thread.h"
 #include <chrono>
 #include <exception>
-#include <pthread.h>
+#include <thread>
 #include "outLog.h"
 
 SafeThread::~SafeThread() {
@@ -9,13 +9,13 @@ SafeThread::~SafeThread() {
     {
         std::lock_guard<std::mutex> lock(mtx_);
         // 线程不能等待自身退出，也不能在回调尚未返回时销毁自身
-        if (std::this_thread::get_id() == thread_id_) std::terminate();
+        if ((thread_joinable_ || joining_) && pthread_equal(pthread_self(), thread_)) std::terminate();
     }
 #endif
     stop(true);
 }
 
-void SafeThread::start(const std::string& name, bool wait) {
+void SafeThread::start(const std::string& name, bool wait, std::size_t stack_size) {
     std::unique_lock<std::mutex> lock(mtx_);
 
     if (state_ != State::Stopped || joining_) {
@@ -24,22 +24,38 @@ void SafeThread::start(const std::string& name, bool wait) {
     }
 
     // 已停止的线程不会再获取锁，可以在锁内回收，避免并发启动
-    if (thread_.joinable()) thread_.join();
+    if (thread_joinable_) {
+        pthread_join(thread_, nullptr);
+        thread_joinable_ = false;
+    }
 
     thread_name_ = name;
     state_ = State::Starting;
 
-    // thread_ 的赋值在锁内，不会与其他 start() 并发
-    // try {
-        thread_ = std::thread(&SafeThread::eventLoop, this);
-#if defined(__linux__)
-        thread_id_ = thread_.get_id();
-#endif
-    // } catch (...) {
-    //     state_ = State::Stopped;
-    //     cv_.notify_all();
-    //     throw;
-    // }
+    // 仅在指定栈大小时创建属性，0 时保持 pthread_create 的默认配置路径。
+    pthread_attr_t attr;
+    pthread_attr_t* attr_ptr = nullptr;
+    int rc = 0;
+    if (stack_size != 0) {
+        rc = pthread_attr_init(&attr);
+        if (rc == 0) {
+            attr_ptr = &attr;
+            rc = pthread_attr_setstacksize(&attr, stack_size);
+        }
+    }
+
+    if (rc == 0) rc = pthread_create(&thread_, attr_ptr, [](void* arg) -> void* {
+        static_cast<SafeThread*>(arg)->eventLoop();
+        return nullptr;
+    }, this);
+    if (attr_ptr != nullptr) pthread_attr_destroy(attr_ptr);
+    if (rc != 0) {
+        state_ = State::Stopped;
+        cv_.notify_all();
+        LOG_ERROR(name, "线程属性设置或创建失败:", rc);
+        return;
+    }
+    thread_joinable_ = true;
 
     if (wait) {
         cv_.wait(lock, [this] { return state_ != State::Starting; });
@@ -55,7 +71,7 @@ void SafeThread::stop(bool wait) {
     // 仅 Linux 查询当前线程 ID；其他平台在回调内须用 stop(false)，由外部等待退出。
     if (!wait) return;
 #if defined(__linux__)
-    if (std::this_thread::get_id() == thread_id_) return;
+    if ((thread_joinable_ || joining_) && pthread_equal(pthread_self(), thread_)) return;
 #endif
 
     // 同一时刻只允许一个调用者回收线程，其他调用者等待回收完成
@@ -64,16 +80,14 @@ void SafeThread::stop(bool wait) {
         return;
     }
 
-    if (!thread_.joinable()) return;
+    if (!thread_joinable_) return;
     joining_ = true;
-    std::thread t = std::move(thread_);
+    pthread_t t = thread_;
+    thread_joinable_ = false;
     lock.unlock();
-    t.join();
+    pthread_join(t, nullptr);
     lock.lock();
     joining_ = false;
-#if defined(__linux__)
-    thread_id_ = std::thread::id();
-#endif
     cv_.notify_all();
 }
 
