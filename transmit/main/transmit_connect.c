@@ -519,9 +519,9 @@ esp_err_t transmit_connect_init(void)
     nimble_port_freertos_init(host_task);
 
     /* 初始化串口命令行，用于配对时输入 key 123456、key Y 或 key N。 */
-    rc = scli_init();
-    if (rc != ESP_OK) {
-        ESP_LOGE(TAG, "scli_init() failed");
-    }
+    // rc = scli_init();
+    // if (rc != ESP_OK) {
+    //     ESP_LOGE(TAG, "scli_init() failed");
+    // }
     return ESP_OK;
 }
