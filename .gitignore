@@ -47,6 +47,3 @@ Thumbs.db
 *.swo
 *~
 
-# 本地旧工程副本；正式构建入口为 receive 和 transmit。
-/receive33/
-/transmit33/
