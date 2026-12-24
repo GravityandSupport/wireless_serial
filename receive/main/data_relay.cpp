@@ -423,10 +423,9 @@ static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_por
 
 // =====================================================================================
 
+static uint8_t udp_receive_buffer[UDP_DATA_MAX_SIZE];
 static void udp_receive_task(int sockfd)
 {
-    // 固定容量仅分配一次，避免 1024 字节接收区长期占用 pthread 栈。
-    std::vector<uint8_t> buffer(UDP_DATA_MAX_SIZE);
     while (udp_receive_thread.isRunning()) {
         // select 会修改集合和超时值，每次等待前必须重新设置。
         fd_set read_fds;
@@ -444,7 +443,7 @@ static void udp_receive_task(int sockfd)
             continue;
         }
 
-        const ssize_t received = recvfrom(sockfd, buffer.data(), buffer.size(), 0, nullptr, nullptr);
+        const ssize_t received = recvfrom(sockfd, udp_receive_buffer, UDP_DATA_MAX_SIZE, 0, nullptr, nullptr);
         if (received < 0) {
             // 非阻塞 socket 在就绪状态变化时可能返回 EAGAIN，不作为有效数据入队。
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -457,7 +456,7 @@ static void udp_receive_task(int sockfd)
         }
 
         // 队列复制整包数据；满时丢新包，不覆盖旧数据，也不等待消费者腾出空间。
-        data_relay_udp_push(buffer.data(), static_cast<size_t>(received));
+        data_relay_udp_push(udp_receive_buffer, static_cast<size_t>(received));
     }
 }
 
