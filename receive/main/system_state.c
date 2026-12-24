@@ -7,11 +7,6 @@
 #include "host/ble_hs.h"
 
 static system_state_t state = {
-    .ble_host_ready = false,
-    .scan_running = false,
-    .sender_count = 0,
-    
-    .ble_connected = false,
     .ble_conn_handle = BLE_HS_CONN_HANDLE_NONE,
 
     .ssid = "",
@@ -68,5 +63,4 @@ void system_state_clear_ble_handles_locked(void)
     /* 新连接必须重新收齐端点，避免沿用上一台发送端的 IP/端口。 */
     state.remote_ip[0] = 0;
     state.remote_port = 0;
-    state.ble_gatt_ready = false;
 }

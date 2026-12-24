@@ -40,11 +40,6 @@ static const char *TAG = "receiver";
 
 static void on_reset(int reason)
 {
-    system_state_lock();
-    system_state_t *state = system_state_get();
-    state->ble_host_ready = false;
-    state->scan_running = false;
-    system_state_unlock();
     receiver_connect_on_reset();
     // wifi_tx_complete(BLE_HS_ENOTSYNCED);
     ESP_LOGW(TAG, "Host reset; reason=%d; waiting for sync", reason);
@@ -57,9 +52,6 @@ static void on_sync(void)
         ESP_LOGE(TAG, "identity address rc=%d", rc);
         return;
     }
-    system_state_lock();
-    system_state_get()->ble_host_ready = true;
-    system_state_unlock();
     ESP_LOGI(TAG, "BLE host synchronized");
     /* 同步后启动扫描线程，统一处理手动唤醒和无连接时的周期扫描。 */
     receiver_scan_init();

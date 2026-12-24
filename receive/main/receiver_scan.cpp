@@ -128,7 +128,6 @@ static void scan_task(void)
         bool should_scan = scan_cv.wait_for(lock, std::chrono::seconds(30), [] { return scan_requested; });
         scan_requested = false;
         lock.unlock();
-        if (!scan_thread.isRunning()) break;
 
         // 只有超时路径检查连接句柄，手动唤醒始终尝试扫描。
         if (!should_scan) {

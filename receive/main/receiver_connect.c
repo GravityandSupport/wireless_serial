@@ -223,7 +223,6 @@ static int connection_gap_event(struct ble_gap_event *event, void *arg)
         }
     } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
         system_state_lock();
-        system_state_t *state = system_state_get();
         system_state_clear_ble_handles_locked();
         system_state_unlock();
         receiver_events_uint8_push(RECEIVER_WAIT_EVENT_BLE_DISCONNECTED, 0, BLE_DISCONNECT_WAIT_MS);
@@ -259,7 +258,6 @@ int receiver_connect_device(const ble_addr_t *address)
 
     system_state_lock();
     system_state_clear_ble_handles_locked();
-    state->ble_mac = *address;
     system_state_unlock();
     
     uint8_t own_addr_type;
@@ -273,7 +271,6 @@ int receiver_connect_device(const ble_addr_t *address)
 void receiver_connect_on_reset(void)
 {
     system_state_lock();
-    system_state_t *state = system_state_get();
     system_state_clear_ble_handles_locked();
     system_state_unlock();
 }

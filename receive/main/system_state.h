@@ -11,37 +11,14 @@
 extern "C" {
 #endif
 
-/* 验证通过的发送端列表容量，满后不覆盖已有条目。 */
-#define RECEIVER_MAX_SENDERS 32
 
 #define WIFI_SSID_MAX 32
 #define WIFI_PASSWORD_MAX 64
 
-typedef struct {
-    ble_addr_t address;          /* BLE 地址及地址类型，不是出厂 MAC 特征值。 */
-    int8_t rssi;                 /* 最近收到广播的信号强度，单位 dBm。 */
-    char name[32];               /* 匹配的广播设备名，保证以 NUL 结尾。 */
-    int64_t last_seen_ms;        /* 最近收到广播的时间，启动后毫秒数。 */
-    int64_t last_verified_ms;    /* 最近一次广播名称及 UUID 匹配成功的时间。 */
-    uint32_t reports;           /* 本轮匹配的广播报告数，已启用重复过滤。 */
-} receiver_sender_t;
-
 /* 系统状态类型在此定义，实际对象只在 system_state.c 中以 static 变量保存。
- * ble_mac 同时保留 BLE 地址类型，val[] 使用 NimBLE 的低字节在前顺序。
  */
 typedef struct {
-    bool ble_host_ready; /* BLE 主机已同步，可以发起操作。 */
-    bool scan_running;   /* 扫描请求已入队或正在扫描。 */
-    receiver_sender_t senders[RECEIVER_MAX_SENDERS];
-    size_t sender_count;
-
     ble_addr_t await_ble_mac; // 准备连接到的蓝牙地址，事件组触发后会连接到这上地址的蓝牙
-
-    bool ble_connected;    /* GAP 链路已建立，不代表服务发现成功。 */
-    bool ble_connecting;   /* 请求已接受，建链或服务/特征发现尚未结束。 */
-    bool ble_gatt_ready;   /* 目标服务及全部七个特征及通用配置订阅发现成功，可以读写。 */
-    int ble_connect_status; /* 最近一次连接/发现结果，使用 BLE_HS_* 错误码。 */
-    ble_addr_t ble_mac;
 
     // 蓝牙句柄
     uint16_t ble_conn_handle; /* 无连接为 BLE_HS_CONN_HANDLE_NONE，不能用 0 判断。 */
