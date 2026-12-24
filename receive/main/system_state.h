@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "nimble/ble.h"
 #include "esp_err.h"
+#include "nvs.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,7 +59,39 @@ typedef struct {
 
 } system_state_t;
 
+/* 在 nvs_flash_init() 成功后、启动访问状态的任务前调用；仅初始化，不自动恢复字段。 */
 esp_err_t system_state_init(void);
+
+/* 返回初始化时打开的借用句柄；初始化前为 0，调用方不得关闭。
+ * 推荐使用下方宏；直接操作句柄时，必须持有 system_state_lock()，完成后解锁。
+ * 原始句柄的 set 操作仍需调用者自行 nvs_commit()。
+ */
+nvs_handle_t system_state_nvs_get_handle(void);
+
+/* 宏使用的公共实现：offset/size 必须对应完整成员；业务方通常不直接调用。
+ * 全程使用 state_mutex 自动加锁，禁止持 system_state_lock() 调用，避免递归死锁。
+ * 仅供任务上下文使用；Flash 操作期间其他状态访问会等待，勿在高频路径反复保存。
+ * 读取先在临时缓冲中校验长度，成功后才修改 RAM；缺键或长度不符保留原值。
+ * 按当前字段的二进制布局存储，字段类型/长度变化需要业务方迁移或更换键名。
+ * 多字段调用不构成事务；读取不触发 AP 重启、串口参数下发等业务事件。
+ */
+esp_err_t system_state_nvs_read_field(const char *key, size_t offset, size_t size);
+esp_err_t system_state_nvs_write_field(const char *key, size_t offset, size_t size);
+
+/* 默认以成员名作为键，按 blob 读/写；写入包含 commit，表达式返回 esp_err_t。
+ * 例如 SYSTEM_STATE_NVS_WRITE(baud_rate)、SYSTEM_STATE_NVS_READ(baud_rate)。
+ * 键名仅允许 1..15 字节，长成员名必须使用 _KEY 版本指定稳定短键：
+ * SYSTEM_STATE_NVS_WRITE_KEY(use_custom_wifi_credentials, "custom_wifi")。
+ * 不自动选择或恢复任何字段，字符串读回后是否有效由调用方按业务约束校验。
+ */
+#define SYSTEM_STATE_NVS_READ_KEY(member, key) \
+    system_state_nvs_read_field((key), offsetof(system_state_t, member), \
+                               sizeof(((system_state_t *)0)->member))
+#define SYSTEM_STATE_NVS_WRITE_KEY(member, key) \
+    system_state_nvs_write_field((key), offsetof(system_state_t, member), \
+                                sizeof(((system_state_t *)0)->member))
+#define SYSTEM_STATE_NVS_READ(member) SYSTEM_STATE_NVS_READ_KEY(member, #member)
+#define SYSTEM_STATE_NVS_WRITE(member) SYSTEM_STATE_NVS_WRITE_KEY(member, #member)
 
 /* 调用者必须持有系统状态锁；清除连接及全部 GATT 句柄和就绪标志。 */
 void system_state_clear_ble_handles_locked(void);
@@ -75,7 +108,8 @@ system_state_t *system_state_get(void);
 
 /* 仅供任务上下文使用，使用前必须成功调用 system_state_init()。
  * 上锁会一直等待到取得锁；必须由同一任务配对解锁，不支持递归上锁。
- * 持锁期间应只做短暂的状态读写，不执行阻塞操作或调用下方自动加锁接口。
+ * 普通调用方持锁期间应只做短暂的状态读写；原生 NVS 操作须持此锁并可能阻塞。
+ * 不得在持锁时调用上方自动加锁的字段读写接口。
  */
 void system_state_lock(void);
 void system_state_unlock(void);
