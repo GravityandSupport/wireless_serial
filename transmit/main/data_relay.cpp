@@ -10,7 +10,6 @@
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 #include "esp_log.h"
-#include "esp_pthread.h"
 #include "esp_random.h"
 #include "wifi_station.h"
 #include "transmit_uart.h"
@@ -227,26 +226,9 @@ extern "C" esp_err_t data_relay_init(void)
     udp_receive_thread.set_callback(udp_receive_task);
     uart_send_thread.set_callback(uart_send_task);
 
-    // UDP 接收含 1025 字节栈缓冲，显式保留旧任务的栈预算；创建后恢复调用方配置。
-    esp_pthread_cfg_t previous_config;
-    const esp_err_t result = esp_pthread_get_cfg(&previous_config);
-    if (result == ESP_ERR_NOT_FOUND) {
-        previous_config = esp_pthread_get_default_config();
-    } else if (result != ESP_OK) {
-        return result;
-    }
-    esp_pthread_cfg_t config = previous_config;
-    if (config.stack_size < 5120) {
-        config.stack_size = 5120;
-    }
-    config.thread_name = "transmit_relay";
-    const esp_err_t err = esp_pthread_set_cfg(&config);
-    if (err != ESP_OK) {
-        return err;
-    }
-    uart_receive_thread.start("uart_receive");
-    udp_receive_thread.start("udp_receive");
-    uart_send_thread.start("uart_send");
-    ESP_ERROR_CHECK(esp_pthread_set_cfg(&previous_config));
+    // UDP 接收含 1025 字节栈缓冲，通过 start 直接设置线程栈预算。
+    uart_receive_thread.start("uart_receive", true, 5120);
+    udp_receive_thread.start("udp_receive", true, 5120);
+    uart_send_thread.start("uart_send", true, 5120);
     return ESP_OK;
 }

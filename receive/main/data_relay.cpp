@@ -8,7 +8,6 @@
 #include <unistd.h>
 
 #include "esp_log.h"
-#include "esp_pthread.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
@@ -838,15 +837,6 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
         return false;
     }
 
-    esp_pthread_cfg_t previous_config;
-    esp_err_t config_result = esp_pthread_get_cfg(&previous_config);
-    if (config_result == ESP_ERR_NOT_FOUND) {
-        previous_config = esp_pthread_get_default_config();
-    } else if (config_result != ESP_OK) {
-        ESP_LOGE("data_relay", "Cannot read I/O thread configuration: %s", esp_err_to_name(config_result));
-        return false;
-    }
-
     cdc_receive_thread.stop(true);
     udp_receive_thread.stop(true);
     cdc_send_thread.stop(true);
@@ -866,38 +856,13 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     udp_receive_thread.set_callback(udp_receive_task, sockfd);
     cdc_send_thread.set_callback(cdc_send_task);
     
-    // SafeThread 的逻辑名不会设置 ESP-IDF 原生任务名，因此逐个配置创建参数。
-    // 保留调用方已有的更大栈、优先级和亲和性；创建结束后必须恢复，不能影响其他线程。
-    esp_pthread_cfg_t io_config = previous_config;
-    if (io_config.stack_size < RELAY_IO_STACK_SIZE) io_config.stack_size = RELAY_IO_STACK_SIZE;
-    io_config.thread_name = "receiver_udp";
-    config_result = esp_pthread_set_cfg(&io_config);
-    if (config_result == ESP_OK) udp_receive_thread.start("udp_receive");
-    if (config_result == ESP_OK) {
-        io_config.thread_name = "receiver_cdc_rx";
-        config_result = esp_pthread_set_cfg(&io_config);
-        if (config_result == ESP_OK) cdc_receive_thread.start("cdc_receive");
-    }
-    if (config_result == ESP_OK) {
-        io_config.thread_name = "receiver_cdc_tx";
-        config_result = esp_pthread_set_cfg(&io_config);
-        if (config_result == ESP_OK) cdc_send_thread.start("cdc_send");
-    }
-    const esp_err_t restore_result = esp_pthread_set_cfg(&previous_config);
-    if (config_result != ESP_OK || restore_result != ESP_OK) {
-        // 中途配置失败时先等待本轮已启动线程退出，再关闭它们共用的 socket。
-        cdc_receive_thread.stop(true);
-        udp_receive_thread.stop(true);
-        cdc_send_thread.stop(true);
-        close(sockfd);
-        sockfd = -1;
-        ESP_LOGE("data_relay", "I/O thread setup failed: %s; restore=%s",
-                 esp_err_to_name(config_result), esp_err_to_name(restore_result));
-        return false;
-    }
+    // 栈大小直接传给各线程，不再修改调用任务的 pthread 配置。
+    udp_receive_thread.start("udp_receive", true, RELAY_IO_STACK_SIZE);
+    cdc_receive_thread.start("cdc_receive", true, RELAY_IO_STACK_SIZE);
+    cdc_send_thread.start("cdc_send", true, RELAY_IO_STACK_SIZE);
 
     ESP_LOGI("data_relay", "Data relay initialized; local=%s:%u remote=%s:%u io_stack=%u",
-             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port, (unsigned)io_config.stack_size);
+             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port, (unsigned)RELAY_IO_STACK_SIZE);
 
     return true;
 }
@@ -914,20 +879,5 @@ extern "C" void data_relay_init(void)
     hid_receive_thread.start("hid_receive");
 
     // 事件线程需要执行 Wi-Fi 初始化，默认 3072 字节栈不足；仅为该线程扩大栈。
-    esp_pthread_cfg_t previous_config;
-    const esp_err_t config_result = esp_pthread_get_cfg(&previous_config);
-    if (config_result == ESP_ERR_NOT_FOUND) {
-        previous_config = esp_pthread_get_default_config();
-    } else {
-        ESP_ERROR_CHECK(config_result);
-    }
-    esp_pthread_cfg_t event_config = previous_config;
-    if (event_config.stack_size < 8192) {
-        event_config.stack_size = 8192;
-    }
-    event_config.thread_name = "receiver_event";
-    ESP_ERROR_CHECK(esp_pthread_set_cfg(&event_config));
-    event_thread.start("receiver_event");
-    // 创建参数属于当前调用任务，及时恢复，避免影响后续创建的其他线程。
-    ESP_ERROR_CHECK(esp_pthread_set_cfg(&previous_config));
+    event_thread.start("receiver_event", true, 8192);
 }

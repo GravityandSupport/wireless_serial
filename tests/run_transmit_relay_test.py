@@ -20,14 +20,6 @@ typedef int esp_err_t;
     'esp_netif_ip_addr.h': '#pragma once\n#include <stdint.h>\ntypedef struct { uint32_t addr; } esp_ip4_addr_t;\n',
     'esp_log.h': '#pragma once\n#define ESP_LOGI(...) ((void)0)\n#define ESP_LOGW(...) ((void)0)\n#define ESP_LOGE(...) ((void)0)\n',
     'esp_random.h': '#pragma once\n#include <stdint.h>\nuint32_t esp_random(void);\n',
-    'esp_pthread.h': '''#pragma once
-#include <stddef.h>
-#include "esp_err.h"
-typedef struct { size_t stack_size; const char *thread_name; } esp_pthread_cfg_t;
-esp_err_t esp_pthread_get_cfg(esp_pthread_cfg_t *);
-esp_pthread_cfg_t esp_pthread_get_default_config(void);
-esp_err_t esp_pthread_set_cfg(const esp_pthread_cfg_t *);
-''',
     'lwip/inet.h': '#pragma once\n#include <arpa/inet.h>\n',
     'lwip/sockets.h': '#pragma once\n#include <sys/socket.h>\n',
 }
@@ -83,6 +75,7 @@ harness = r'''
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <pthread.h>
 #include <vector>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -90,13 +83,17 @@ harness = r'''
 #include <unistd.h>
 #include "wifi_station.h"
 #include "transmit_uart.h"
-#include "esp_pthread.h"
 static std::atomic<bool> wifi_up{false}, uart_blocked{false};
 static std::atomic<unsigned> uart_calls{0}, send_failures{0}, send_attempts{0};
 static std::mutex uart_mutex;
 static std::vector<uint8_t> uart_bytes;
-static int get_cfg_result=ESP_ERR_NOT_FOUND, set_cfg_result=ESP_OK, cfg_writes=0;
-static esp_pthread_cfg_t last_cfg;
+static std::vector<size_t> requested_stacks;
+extern "C" int __real_pthread_attr_setstacksize(pthread_attr_t *, size_t);
+extern "C" int __wrap_pthread_attr_setstacksize(pthread_attr_t *attr, size_t size){
+ requested_stacks.push_back(size);
+ // 记录固件请求的字节数；Linux 实际线程采用足够主机运行的栈。
+ return __real_pthread_attr_setstacksize(attr,std::max(size,size_t(256*1024)));
+}
 extern "C" esp_err_t transmit_wifi_get_status(transmit_wifi_status_t *status){
  *status={};status->has_ip=wifi_up.load();return ESP_OK;
 }
@@ -109,9 +106,6 @@ extern "C" esp_err_t transmit_uart_send(const uint8_t *data,size_t size,size_t *
  uart_bytes.insert(uart_bytes.end(),data,data+*written);
  return *written==size?ESP_OK:ESP_FAIL;
 }
-esp_err_t esp_pthread_get_cfg(esp_pthread_cfg_t *out){*out={2048,"original"};return get_cfg_result;}
-esp_pthread_cfg_t esp_pthread_get_default_config(){return {3072,"default"};}
-esp_err_t esp_pthread_set_cfg(const esp_pthread_cfg_t *cfg){++cfg_writes;last_cfg=*cfg;return set_cfg_result;}
 uint32_t esp_random(){static std::atomic<unsigned> n{1234};return n++;}
 static ssize_t relay_sendto(int fd,const void *data,size_t size,int flags,const struct sockaddr *peer,socklen_t length){
  ++send_attempts;
@@ -165,16 +159,11 @@ int main(){
  assert(data_relay_udp_start("0.0.0.0",42)==ESP_ERR_INVALID_ARG);
  assert(data_relay_udp_start("127.0.0.1",0)==ESP_ERR_INVALID_ARG);
  assert(data_relay_local_port()==0);
- // 配置失败不得启动半套线程，允许初始化调用方修正后再次尝试。
- get_cfg_result=41;assert(data_relay_init()==41 && cfg_writes==0);
- get_cfg_result=ESP_ERR_NOT_FOUND;set_cfg_result=42;
- assert(data_relay_init()==42 && !uart_receive_thread.isRunning());
- set_cfg_result=ESP_OK;
  uint16_t peer_port,other_port;int peer=peer_socket(&peer_port),other=peer_socket(&other_port);
  assert(data_relay_udp_start("127.0.0.1",peer_port)==ESP_OK);
  for(uint8_t i=0;i<10;++i)assert(data_relay_uart_push(&i,1));
  assert(data_relay_init()==ESP_OK);
- assert(last_cfg.stack_size==3072 && std::strcmp(last_cfg.thread_name,"default")==0);
+ assert((requested_stacks==std::vector<size_t>{5120,5120,5120}));
  until([]{return uart_data_queue.size()==9;});
  uint8_t tail=10;assert(data_relay_uart_push(&tail,1));
  tail=11;assert(!data_relay_uart_push(&tail,1));
@@ -182,7 +171,7 @@ int main(){
  wifi_up=true;until([]{return data_relay_local_port()!=0;});
  uint16_t local=data_relay_local_port();assert(local>=1000 && local<=9999);
  for(uint8_t i=0;i<11;++i)assert(receive(peer,local)==std::vector<uint8_t>{i});
- int writes=cfg_writes;assert(data_relay_init()==ESP_OK && cfg_writes==writes && data_relay_local_port()==local);
+ assert(data_relay_init()==ESP_OK && requested_stacks.size()==3 && data_relay_local_port()==local);
  // 发送失败期间保留在途数据；目标更新后重试同一份数据，socket 和源端口不变。
  send_failures=100000;unsigned attempts=send_attempts;
  assert(data_relay_uart_push(&tail,1));until([&]{return send_attempts>attempts;});
@@ -212,7 +201,7 @@ int main(){
  uart_receive_thread.stop(false);udp_receive_thread.stop(false);uart_send_thread.stop(false);
  uart_receive_thread.stop(true);udp_receive_thread.stop(true);uart_send_thread.stop(true);
  assert(data_relay_local_port()==0);close(peer);close(other);
- puts("PASS: full transmit relay, real queues/threads/UDP, FIFO/full/copy, init failures, source filtering, retries, partial UART, Wi-Fi recovery");
+ puts("PASS: full transmit relay, real queues/threads/UDP, FIFO/full/copy, stack arguments, source filtering, retries, partial UART, Wi-Fi recovery");
 }
 '''.replace('RELAY_SOURCE', str(root / 'transmit/main/data_relay.cpp'))
 with tempfile.TemporaryDirectory(prefix='transmit-relay-test-') as directory:
@@ -226,7 +215,7 @@ with tempfile.TemporaryDirectory(prefix='transmit-relay-test-') as directory:
     binary = temp / 'test'
     subprocess.run(['g++', '-std=c++17', '-pthread', '-I' + str(temp),
                     '-I' + str(root / 'transmit/main'), str(source),
-                    str(root / 'receive/main/safe_thread.cpp'), '-o', str(binary)], check=True)
+                    str(root / 'receive/main/safe_thread.cpp'), '-Wl,--wrap=pthread_attr_setstacksize', '-o', str(binary)], check=True)
     subprocess.run(['g++', '-std=c++17', '-pthread', '-fsyntax-only',
                     '-I' + str(temp), str(root / 'transmit/main/transmit_uart.cpp')], check=True)
     subprocess.run([str(binary)], check=True, timeout=30)
