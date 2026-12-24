@@ -61,7 +61,8 @@ static void on_sync(void)
     system_state_get()->ble_host_ready = true;
     system_state_unlock();
     ESP_LOGI(TAG, "BLE host synchronized");
-    /* 同步后等待 PC 的 HID 扫描命令，不再自动扫描。 */
+    /* 同步后启动扫描线程，统一处理手动唤醒和无连接时的周期扫描。 */
+    receiver_scan_init();
 }
 
 static void host_task(void *param)

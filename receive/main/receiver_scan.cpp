@@ -1,6 +1,10 @@
 #include "receiver_scan.h"
 #include <string.h>
 #include <vector>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include "safe_thread.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nimble/nimble_port.h"
@@ -23,6 +27,11 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg);
                              (addr)->val[2], (addr)->val[1], (addr)->val[0]
 
 static std::vector<ble_addr_t> ble_device_list;
+
+static std::mutex scan_mutex;
+static std::condition_variable scan_cv;
+static bool scan_requested = false;
+static SafeThread scan_thread;
 
 static bool same_address(const ble_addr_t *a, const ble_addr_t *b)
 {
@@ -91,7 +100,7 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
-extern "C" int ble_scan_once(uint32_t duration_ms)
+static int ble_scan_once(uint32_t duration_ms)
 {
     if (duration_ms == 0 || duration_ms >= BLE_HS_FOREVER) {
         return BLE_HS_EINVAL;
@@ -111,9 +120,42 @@ extern "C" int ble_scan_once(uint32_t duration_ms)
     return rc;
 }
 
+static void scan_task(void)
+{
+    while (scan_thread.isRunning()) {
+        std::unique_lock<std::mutex> lock(scan_mutex);
+        // 保存手动请求，避免通知早于等待时丢失；谓词同时过滤条件变量的虚假唤醒。
+        bool should_scan = scan_cv.wait_for(lock, std::chrono::seconds(30), [] { return scan_requested; });
+        scan_requested = false;
+        lock.unlock();
+        if (!scan_thread.isRunning()) break;
 
+        // 只有超时路径检查连接句柄，手动唤醒始终尝试扫描。
+        if (!should_scan) {
+            system_state_lock();
+            should_scan = system_state_get()->ble_conn_handle == BLE_HS_CONN_HANDLE_NONE;
+            system_state_unlock();
+        }
+        if (!should_scan) continue;
 
+        const int rc = ble_scan_once(2500);
+        uint8_t status = rc == 0 ? RECEIVER_HID_SCAN_STARTED : RECEIVER_HID_SCAN_FAILED;
+        receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+    }
+}
 
+extern "C" void receiver_scan_init(void)
+{
+    if (scan_thread.isRunning()) return;
+    scan_thread.set_callback(scan_task);
+    scan_thread.start("ble_scan");
+}
 
-
-
+extern "C" void receiver_scan_request(void)
+{
+    {
+        std::lock_guard<std::mutex> lock(scan_mutex);
+        scan_requested = true;
+    }
+    scan_cv.notify_one();
+}

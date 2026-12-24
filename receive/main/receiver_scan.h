@@ -10,12 +10,13 @@
 extern "C" {
 #endif
 
-/* C 接口，普通任务调用，不可在 ISR 调用；duration_ms 为 1..INT32_MAX-1 毫秒。
- * 时长有效后先清空地址列表，再推断地址类型并直接请求被动扫描，不自动重试。
- * 返回 0 表示扫描已启动，并非扫描结束；失败返回 NimBLE 错误码。
- * 名称及服务 UUID 匹配的地址追加到列表并通过 HID 上报，结束时上报完成状态。
+/* BLE 主机同步后启动扫描线程；每次等待 30 秒，超时且无连接时扫描 2500 ms。 */
+void receiver_scan_init(void);
+
+/* 普通任务调用，不可在 ISR 调用；唤醒扫描线程，不检查当前连接句柄。
+ * 启动结果由扫描线程通过 HID 上报；设备地址及扫描完成上报保持不变。
  */
-int ble_scan_once(uint32_t duration_ms);
+void receiver_scan_request(void);
 
 
 #ifdef __cplusplus

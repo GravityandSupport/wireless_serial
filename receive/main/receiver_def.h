@@ -10,7 +10,7 @@
 #define RECEIVER_EVENT_SEND_LOCAL_ENDPOINT 5U // 本机事件：向 BLE 对端先写 AP IPv4 文本，再写本地 UDP 端口文本，不含结尾 NUL。
 #define RECEIVER_EVENT_START_UDP 6U // 本机事件：快照系统状态中的本地端口和远端地址，在中继事件线程初始化 UDP。
 #define RECEIVER_EVENT_CONNECT_BLE 7U // 本机事件：连接 await_ble_mac 保存的地址，失败时通过 HID 上报连接结果。
-#define RECEIVER_EVENT_SCAN_BLE 8U // 本机事件：启动一次 2500 ms BLE 扫描，通过 HID 上报启动状态。
+#define RECEIVER_EVENT_SCAN_BLE 8U // 本机事件：手动唤醒扫描线程，尝试扫描 2500 ms，由扫描线程通过 HID 上报启动状态。
 #define RECEIVER_EVENT_START_BLE_RECEIVE 9U // 本机事件：等待旧 BLE 接收线程停止后重新启动，保留已入队的数据。
 #define RECEIVER_EVENT_SEND_UART_CONFIG 10U // 本机事件：读取最新 CDC 串口参数，通过 BLE 01/07 下发；事件线程等待写入结果，USB 回调不等待。
 

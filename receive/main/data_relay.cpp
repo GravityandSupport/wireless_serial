@@ -40,8 +40,6 @@ ThreadSafeBoundedQueue<std::vector<uint8_t>> cdc_data_queue(
 // 队列保存 UDP 接收数据及本地待发给主机的数据；网络收包上限保持 1024 字节。
 constexpr size_t UDP_DATA_QUEUE_CAPACITY = 15;
 constexpr size_t UDP_DATA_MAX_SIZE = 1024;
-// POSIX socket/select、USB 和调试打印会叠加调用栈；只提高中继 I/O 线程的创建预算。
-constexpr size_t RELAY_IO_STACK_SIZE = 6144;
 ThreadSafeBoundedQueue<std::vector<uint8_t>> udp_data_queue(
     UDP_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
@@ -623,9 +621,7 @@ static void handle_connect_ble(void)
 
 static void handle_scan_ble(void)
 {
-    int rc = ble_scan_once(2500);
-    uint8_t status = rc == 0 ? RECEIVER_HID_SCAN_STARTED : RECEIVER_HID_SCAN_FAILED;
-    receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+    receiver_scan_request();
 }
 
 static void handle_write_cccd(void)
@@ -856,12 +852,12 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     cdc_send_thread.set_callback(cdc_send_task);
     
     // 栈大小直接传给各线程，不再修改调用任务的 pthread 配置。
-    udp_receive_thread.start("udp_receive", true, RELAY_IO_STACK_SIZE);
-    cdc_receive_thread.start("cdc_receive", true, RELAY_IO_STACK_SIZE);
-    cdc_send_thread.start("cdc_send", true, RELAY_IO_STACK_SIZE);
+    udp_receive_thread.start("udp_receive", true, 4096);
+    cdc_receive_thread.start("cdc_receive", true, 4096);
+    cdc_send_thread.start("cdc_send", true, 4096);
 
     ESP_LOGI("data_relay", "Data relay initialized; local=%s:%u remote=%s:%u io_stack=%u",
-             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port, (unsigned)RELAY_IO_STACK_SIZE);
+             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port, (unsigned)4096);
 
     return true;
 }
