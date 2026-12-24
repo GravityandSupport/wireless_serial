@@ -1,98 +1,52 @@
-# Prerequisites
-*.d
+# 构建入口、源码、sdkconfig、默认配置、分区表和依赖锁文件均应提交。
+# 只排除可重新生成的文件和本机环境，避免按源码扩展名放行时漏掉配置。
 
-# Object files
+# ESP-IDF / CMake 构建产物。
+**/build/
+**/build-*/
+**/cmake-build-*/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/compile_commands.json
+**/managed_components/
+
+# 编译、链接、烧录及调试产物。
 *.o
-*.ko
 *.obj
-*.elf
-
-# Linker output
-*.ilk
-*.map
-*.exp
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Libraries
-*.lib
 *.a
-*.la
-*.lo
-
-# Shared objects (inc. Windows DLLs)
-*.dll
 *.so
-*.so.*
+*.dll
 *.dylib
-
-# Executables
-*.exe
-*.out
-*.app
-*.i*86
-*.x86_64
+*.elf
+*.bin
 *.hex
-
-# Debug files
-*.dSYM/
+*.map
+*.d
 *.su
-*.idb
-*.pdb
+*.gcda
+*.gcno
+*.log
 
-# Kernel Module Compile Results
-*.mod*
-*.cmd
-.tmp_versions/
-modules.order
-Module.symvers
-Mkfile.old
-dkms.conf
+# 保留当前 sdkconfig；旧配置备份不提交。
+sdkconfig.old
+sdkconfig.old.*
 
-# debug information files
-*.dwo
-# 忽略所有文件
-*
+# Python 缓存和本机工具环境。
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
 
-# 但不忽略目录（关键！）
-!*/
-
-# 跟踪 C/C++ 源文件和头文件
-!*.c
-!*.h
-!*.cpp
-!*.hpp
-
-# 协议记录与项目记忆
-!/AGENTS.md
-!/docs/usb_hid_protocol.md
-
-# 记录忽略规则本身及 PC HID 命令工具，继续忽略缓存和其他生成文件。
-!/.gitignore
-!/host_pc/hid_sender.py
-!/host_pc/test_hid_sender.py
-!/host_pc/README.md
-!/host_pc/requirements.txt
-!/receive/main/CMakeLists.txt
-
-receive/managed_components/*
-
-# 发送端转发组件与 UART menuconfig 配置必须随代码保存。
-!/transmit/main/CMakeLists.txt
-!/transmit/main/Kconfig.projbuild
-
-# 接收端队列转发主机回归测试入口。
-!/tests/run_receiver_udp_queue_test.py
-
-# 接收端 BLE 接收队列主机回归测试入口。
-!/tests/run_receiver_ble_queue_test.py
-!/tests/run_receiver_thread_config_test.py
-!/tests/run_uart_config_test.py
-
-# 公共 OTA 主机回归测试入口。
-!/tests/run_ota_test.py
-
-# 发送端重构的真实队列、线程与 UDP 主机回归入口。
-!/tests/run_transmit_relay_test.py
+# 本地旧工程副本；正式构建入口为 receive 和 transmit。
+/receive33/
+/transmit33/

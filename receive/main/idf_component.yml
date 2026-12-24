@@ -1,0 +1,3 @@
+dependencies:
+  # 当前 CDC/HID 实现使用 1.x 接口，避免自动升级到不兼容的 2.x。
+  espressif/esp_tinyusb: "^1.7.6"
