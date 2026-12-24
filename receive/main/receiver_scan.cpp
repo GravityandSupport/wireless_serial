@@ -30,7 +30,7 @@ static std::vector<ble_addr_t> ble_device_list;
 
 static std::mutex scan_mutex;
 static std::condition_variable scan_cv;
-static bool scan_requested = false;
+static bool scan_requested = true; // 开机默认先扫描一次设备蓝牙
 static SafeThread scan_thread;
 
 static bool same_address(const ble_addr_t *a, const ble_addr_t *b)
