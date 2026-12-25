@@ -2,5 +2,8 @@
 # CMakeLists in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.16)
 
+# 配置文件采用 UTF-8；在加载 IDF 前设置，避免 Windows 下 Python 按 GBK 读取中文注释。
+set(ENV{PYTHONUTF8} "1")
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(wireless_receive)
