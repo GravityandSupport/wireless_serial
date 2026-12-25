@@ -34,6 +34,7 @@
 #include "receiver_scan.h"
 #include "wifi_ap.h"
 #include "system_state.h"
+#include "nvs_config.h"
 #include "host/ble_att.h"
 
 static const char *TAG = "receiver";
@@ -68,7 +69,7 @@ static void host_task(void *param)
 void app_main(void)
 {
     printf("ota state: %d\n", 330);
-    /* NVS 用于协议栈底层存储；发送设备列表本身只保存在 RAM 中。 */
+    /* NVS 用于协议栈底层存储和持久化配置；发送设备列表只保存在 RAM 中。 */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -76,6 +77,8 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
     
+    /* 在任何配置消费者启动前，从 NVS 加载独立的配置缓存。 */
+    ESP_ERROR_CHECK(nvs_config_init());
     ESP_ERROR_CHECK(system_state_init());
     /* 提前启动中继 HID 消费线程，确保 USB 启用后的首条命令能被处理。 */
     data_relay_init();

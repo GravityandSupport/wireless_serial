@@ -1,6 +1,7 @@
 set(srcs "main.c" 
         "wifi_ap.c" 
-        "system_state.c" 
+        "system_state.c"
+        "nvs_config.c"
         "receiver_scan.cpp" 
         "receiver_connect.c" 
         "receiver_send.cpp"
