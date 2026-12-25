@@ -28,7 +28,7 @@ assert 'hid_receive_task' not in usb
 assert 'HID_RECEIVE_DATA_COUNT' not in usb
 headers={
 'freertos/FreeRTOS.h':'#pragma once\n',
-'esp_err.h':'#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\n',
+'esp_err.h':'#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_ERROR_CHECK_WITHOUT_ABORT(x) ((void)(x))\n',
 'esp_log.h':'#pragma once\n#define ESP_LOGI(...) ((void)0)\n#define ESP_LOGW(...) ((void)0)\n#define ESP_LOGE(...) ((void)0)\n#define ESP_LOG_BUFFER_HEX_LEVEL(...) ((void)0)\n',
 'nimble/ble.h':'#pragma once\n#include <stdint.h>\ntypedef struct { uint8_t type; uint8_t val[6]; } ble_addr_t;\n',
 'host/ble_hs.h':r'''#pragma once
@@ -92,11 +92,18 @@ static unsigned terminated=0;
 static unsigned saved_addresses=0;
 static int save_error=0;
 static ble_addr_t saved_address;
+static nvs_config_t persisted={};
+static unsigned saved_fields=0;
 extern "C" esp_err_t nvs_config_write_field(const char *name,size_t offset,size_t size,const void *data,size_t length){
- assert(!strcmp(name,"ble_mac") && offset==offsetof(nvs_config_t,ble_mac));
- assert(size==sizeof(ble_addr_t) && length==size);
+ assert(offset+size<=sizeof(persisted) && length==size);
  assert(state_mutex.try_lock());state_mutex.unlock();
- ++saved_addresses;memcpy(&saved_address,data,size);return save_error;
+ ++saved_fields;
+ if(!save_error)memcpy(reinterpret_cast<uint8_t *>(&persisted)+offset,data,size);
+ if(!strcmp(name,"ble_mac")){
+  assert(offset==offsetof(nvs_config_t,ble_mac) && size==sizeof(ble_addr_t));
+  ++saved_addresses;memcpy(&saved_address,data,size);
+ }
+ return save_error;
 }
 extern "C" void system_state_lock(){state_mutex.lock();}
 extern "C" void system_state_unlock(){state_mutex.unlock();}
@@ -170,6 +177,20 @@ int main(){
  assert(!strcmp(state.pass,"12345678") && posted_events.size()==5);
  apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{});
  assert(state.pass[0]==0 && posted_events.size()==6);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_SSID,std::vector<uint8_t>(WIFI_SSID_MAX,'s'));
+ assert(strlen(persisted.ssid)==WIFI_SSID_MAX);
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_SSID,{'a','p'});
+ for(size_t i=2;i<sizeof(persisted.ssid);++i)assert(persisted.ssid[i]==0);
+ assert(persisted.use_custom_wifi_credentials && !strcmp(persisted.pass, state.pass));
+ assert(!strcmp(persisted.ssid,state.ssid));
+ unsigned before_invalid=saved_fields;
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_SSID,{});
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_SET_PASS,{'x'});
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{2});
+ assert(saved_fields==before_invalid);
+ save_error=27;apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{0});
+ assert(!state.use_custom_wifi_credentials && persisted.use_custom_wifi_credentials);save_error=0;
+ apply_wifi_command(RECEIVER_HID_SUB_WIFI_AP_DEFAULT,{0});assert(!persisted.use_custom_wifi_credentials);
  posted_events.clear();
 
  // 直接运行迁移后的生产写入函数，确认帧头、长度和二进制数据不变。
@@ -227,9 +248,11 @@ int main(){
  assert(state.baud_rate==57600 && state.data_bits==7 && state.stop_bits==1 && state.parity==2);
  assert(write_calls==before_cdc && posted_events==std::vector<uint8_t>({RECEIVER_EVENT_SEND_UART_CONFIG}));
  on_line_coding_changed(0,&coding_event);assert(posted_events.size()==1);
+ const unsigned before_persist=saved_fields;
  // 与事件线程相同，回调返回后调用真实发送函数，核对采集到的四个参数。
  assert(receiver_send_uart_config());
  assert(written_frame==std::vector<uint8_t>({'B','L','E',1,7,0,0,0xe1,0,7,1,2}));
+ assert(saved_fields==before_persist+4 && persisted.baud_rate==57600 && persisted.data_bits==7 && persisted.stop_bits==1 && persisted.parity==2);
  on_line_coding_changed(0,nullptr);
  coding.data_bits=16;on_line_coding_changed(0,&coding_event);
  coding.data_bits=7;coding.bit_rate=0;on_line_coding_changed(0,&coding_event);

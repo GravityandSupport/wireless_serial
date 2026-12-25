@@ -124,6 +124,11 @@ extern "C" bool receiver_send_uart_config(void)
     payload[1] = static_cast<uint8_t>(baud_rate >> 16);
     payload[2] = static_cast<uint8_t>(baud_rate >> 8);
     payload[3] = static_cast<uint8_t>(baud_rate);
+    // 复用现有事件线程保存 CDC 参数，USB 回调不写 Flash；失败仅记录错误，继续下发。
+    ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(baud_rate, &baud_rate, sizeof(baud_rate)));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(data_bits, &payload[4], sizeof(payload[4])));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(stop_bits, &payload[5], sizeof(payload[5])));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(parity, &payload[6], sizeof(payload[6])));
     // BLE 写入可能等待回调，必须在状态锁外复用通用配置发送接口。
     return receiver_config_write(BLE_CONFIG_FUNC_UART, payload, sizeof(payload));
 }
@@ -289,6 +294,8 @@ static void hid_receive_task(void)
                 const bool mode_changed = state->use_custom_wifi_credentials != use_custom_credentials;
                 state->use_custom_wifi_credentials = use_custom_credentials;
                 system_state_unlock();
+                // 写 Flash 不持状态锁；重复设置仍可重试上次失败的持久化。
+                ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(use_custom_wifi_credentials, &use_custom_credentials, sizeof(use_custom_credentials)));
                 // 重复设置同一模式不重启；比较和更新在同一锁内完成，事件仍在解锁后投递。
                 if (mode_changed && !data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
                     ESP_LOGW("data_relay", "AP mode updated, but restart event queue full");
@@ -300,11 +307,14 @@ static void hid_receive_task(void)
                     ESP_LOGW("data_relay", "Invalid AP SSID length or embedded NUL");
                     break;
                 }
+                // 完整数组补零，状态与 NVS 复用同一份快照，Flash 写入不持状态锁。
+                char ssid[WIFI_SSID_MAX + 1] = {};
+                std::memcpy(ssid, payload, data_length);
                 system_state_lock();
                 system_state_t *state = system_state_get();
-                std::memcpy(state->ssid, payload, data_length);
-                state->ssid[data_length] = '\0';
+                std::memcpy(state->ssid, ssid, sizeof(ssid));
                 system_state_unlock();
+                ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(ssid, ssid, sizeof(ssid)));
                 if (!data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
                     ESP_LOGW("data_relay", "SSID updated, but AP restart event queue full");
                 }
@@ -315,14 +325,16 @@ static void hid_receive_task(void)
                     ESP_LOGW("data_relay", "Invalid AP password length or embedded NUL");
                     break;
                 }
+                /* 清除旧密码尾部；允许零长度配置，表示开放 AP。 */
+                char pass[WIFI_PASSWORD_MAX + 1] = {};
+                std::memcpy(pass, payload, data_length);
                 system_state_lock();
                 system_state_t *state = system_state_get();
-                /* 清除旧密码尾部；允许零长度配置，表示开放 AP。 */
-                std::memset(state->pass, 0, sizeof(state->pass));
-                std::memcpy(state->pass, payload, data_length);
+                std::memcpy(state->pass, pass, sizeof(pass));
                 // 自动模式也保存自定义密码，但仅自定义模式下需要立即应用；不能在解锁后读取 state。
                 const bool restart_ap = state->use_custom_wifi_credentials;
                 system_state_unlock();
+                ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(pass, pass, sizeof(pass)));
                 if (restart_ap && !data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
                     ESP_LOGW("data_relay", "Password updated, but AP restart event queue full");
                 }
