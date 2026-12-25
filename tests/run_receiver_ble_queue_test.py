@@ -28,7 +28,7 @@ assert 'hid_receive_task' not in usb
 assert 'HID_RECEIVE_DATA_COUNT' not in usb
 headers={
 'freertos/FreeRTOS.h':'#pragma once\n',
-'esp_err.h':'#pragma once\ntypedef int esp_err_t;\n',
+'esp_err.h':'#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\n',
 'esp_log.h':'#pragma once\n#define ESP_LOGI(...) ((void)0)\n#define ESP_LOGW(...) ((void)0)\n#define ESP_LOGE(...) ((void)0)\n#define ESP_LOG_BUFFER_HEX_LEVEL(...) ((void)0)\n',
 'nimble/ble.h':'#pragma once\n#include <stdint.h>\ntypedef struct { uint8_t type; uint8_t val[6]; } ble_addr_t;\n',
 'host/ble_hs.h':r'''#pragma once
@@ -89,6 +89,15 @@ static unsigned write_calls=0;
 static std::vector<uint8_t> posted_events;
 static uint8_t last_status;
 static unsigned terminated=0;
+static unsigned saved_addresses=0;
+static int save_error=0;
+static ble_addr_t saved_address;
+extern "C" esp_err_t nvs_config_write_field(const char *name,size_t offset,size_t size,const void *data,size_t length){
+ assert(!strcmp(name,"ble_mac") && offset==offsetof(nvs_config_t,ble_mac));
+ assert(size==sizeof(ble_addr_t) && length==size);
+ assert(state_mutex.try_lock());state_mutex.unlock();
+ ++saved_addresses;memcpy(&saved_address,data,size);return save_error;
+}
 extern "C" void system_state_lock(){state_mutex.lock();}
 extern "C" void system_state_unlock(){state_mutex.unlock();}
 extern "C" system_state_t *system_state_get(){return &state;}
@@ -292,8 +301,11 @@ int main(){
  handle_start_ble_receive();assert(wait_port(0));ble_receive_thread.stop(true);
  assert(!strcmp(state.remote_ip,"192.168.4.3") && udp_events==2+invalid_frames.size());
  state.ble_config_cccd_handle=12;
- write_ok=false;handle_write_cccd();assert(posted_events.empty() && terminated==1 && last_status==RECEIVER_HID_CONNECT_FAILED);
- write_ok=true;handle_write_cccd();assert(posted_events==std::vector<uint8_t>({RECEIVER_EVENT_START_BLE_RECEIVE,RECEIVER_EVENT_SEND_UART_CONFIG,RECEIVER_EVENT_WIFI_AP}) && last_status==RECEIVER_HID_CONNECT_SUCCESS);
+ write_ok=false;handle_write_cccd();assert(saved_addresses==0);assert(posted_events.empty() && terminated==1 && last_status==RECEIVER_HID_CONNECT_FAILED);
+ state.await_ble_mac={1,{1,2,3,4,5,6}};
+ write_ok=true;handle_write_cccd();assert(saved_addresses==1 && !memcmp(&saved_address,&state.await_ble_mac,sizeof(saved_address)));assert(posted_events==std::vector<uint8_t>({RECEIVER_EVENT_START_BLE_RECEIVE,RECEIVER_EVENT_SEND_UART_CONFIG,RECEIVER_EVENT_WIFI_AP}) && last_status==RECEIVER_HID_CONNECT_SUCCESS);
+ posted_events.clear();save_error=27;handle_write_cccd();
+ assert(saved_addresses==2 && last_status==RECEIVER_HID_CONNECT_SUCCESS && terminated==1);
  posted_events.clear();state.ble_config_cccd_handle=0;handle_write_cccd();assert(posted_events.empty());
  puts("PASS: configuration framing/validation, endian conversion, byte-vector copying, FIFO/full queue, limits/errors, async parsing, restart, CCCD startup success/failure");
 }

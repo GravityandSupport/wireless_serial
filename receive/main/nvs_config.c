@@ -71,7 +71,8 @@ esp_err_t nvs_config_init(void)
     /* 先提供给 NVS 直读接口使用；快照及写入接口仍由 initialized 阻止提前访问。 */
     config_handle = handle;
 
-    /* 缺键保留 loaded 中的默认值；其他错误统一回收，禁止发布半份快照。 */
+    /* 每次重试从默认值开始，缺键不继承上次失败留下的部分缓存。 */
+    config = defaults;
 #define LOAD_CONFIG_FIELD(member) \
     do { \
         result = NVS_CONFIG_READ_NVS(member, &config.member, sizeof(config.member)); \
@@ -86,6 +87,7 @@ esp_err_t nvs_config_init(void)
     LOAD_CONFIG_FIELD(data_bits);
     LOAD_CONFIG_FIELD(stop_bits);
     LOAD_CONFIG_FIELD(parity);
+    LOAD_CONFIG_FIELD(ble_mac);
 #undef LOAD_CONFIG_FIELD
 
     initialized = true;

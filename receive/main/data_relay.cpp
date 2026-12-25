@@ -23,6 +23,7 @@
 #include "esp_random.h"
 #include "system_state.h"
 #include "receiver_connect.h"
+#include "nvs_config.h"
 #include "receiver_send.h"
 #include "wifi_ap.h"
 #include "esp_wifi.h"
@@ -630,6 +631,8 @@ static void handle_write_cccd(void)
     const system_state_t *state = system_state_get();
     const uint16_t connection = state->ble_conn_handle;
     const uint16_t cccd = state->ble_config_cccd_handle;
+    // 等待订阅确认前复制地址，避免后续 HID 请求修改待连接地址。
+    const ble_addr_t address = state->await_ble_mac;
     system_state_unlock();
     if (connection == BLE_HS_CONN_HANDLE_NONE || cccd == 0) {
         return;
@@ -652,6 +655,11 @@ static void handle_write_cccd(void)
             ESP_LOGW("data_relay", "Failed to enqueue AP start event");
         }
         send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
+        // 仅订阅成功后记住设备；Flash 写入在状态锁外，失败不撤销连接。
+        const esp_err_t rc = NVS_CONFIG_WRITE(ble_mac, &address, sizeof(address));
+        if (rc != ESP_OK) {
+            ESP_LOGW("data_relay", "Failed to save last BLE address; rc=%d", rc);
+        }
     } else {
         send_connection_status(RECEIVER_HID_CONNECT_FAILED);
         const int rc = ble_gap_terminate(connection, BLE_ERR_REM_USER_CONN_TERM);

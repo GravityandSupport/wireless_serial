@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "nimble/ble.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,6 +24,8 @@ typedef struct {
     uint8_t data_bits;
     uint8_t stop_bits;
     uint8_t parity;
+
+    ble_addr_t ble_mac; // 上次连接的蓝牙地址
 } nvs_config_t;
 
 /* nvs_flash_init 成功后、启动消费者前调用；成功后重复调用不重新加载。

@@ -86,6 +86,7 @@ static int stored, short_read, get_calls, closes;
 static size_t stored_size;
 static unsigned char bytes[512];
 static char stored_key[16];
+static const ble_addr_t historical_address = {1,{1,2,3,4,5,6}};
 SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *storage) {
     if (++create_calls==fail_create) return NULL;
     assert(storage);storage->locked=0;state_lock=storage;
@@ -108,6 +109,12 @@ esp_err_t nvs_set_blob(nvs_handle_t h,const char *key,const void *p,size_t n) {
 }
 esp_err_t nvs_get_blob(nvs_handle_t h,const char *key,void *p,size_t *n) {
     check_flash(h);++get_calls;if(get_error)return get_error;
+    /* 独立保存历史地址，验证启动加载而非仅验证运行期间缓存。 */
+    if(!strcmp(key,"ble_mac")) {
+        if(!p){*n=sizeof(historical_address);return ESP_OK;}
+        assert(*n>=sizeof(historical_address));
+        memcpy(p,&historical_address,sizeof(historical_address));*n=sizeof(historical_address);return ESP_OK;
+    }
     if(!stored||strcmp(key,stored_key))return ESP_ERR_NVS_NOT_FOUND;
     if(!p){*n=stored_size;return ESP_OK;}
     assert(*n>=stored_size);memcpy(p,bytes,stored_size);*n=stored_size-short_read;return ESP_OK;
@@ -130,6 +137,9 @@ int main(void) {
     int opens=open_calls, reads=get_calls;
     assert(nvs_config_init()==ESP_OK&&open_calls==opens&&get_calls==reads);
     assert(NVS_CONFIG_READ(baud_rate,&output,sizeof(output))==ESP_OK&&output==9600);
+    ble_addr_t address={0};
+    assert(NVS_CONFIG_READ(ble_mac,&address,sizeof(address))==ESP_OK);
+    assert(!memcmp(&address,&historical_address,sizeof(address)));
     uint8_t bits=0;
     assert(NVS_CONFIG_READ(data_bits,&bits,sizeof(bits))==ESP_OK&&bits==8);
     assert(NVS_CONFIG_READ(baud_rate,&output,1)==ESP_ERR_INVALID_SIZE);

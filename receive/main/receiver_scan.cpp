@@ -10,6 +10,9 @@
 #include "nimble/nimble_port.h"
 #include "host/ble_hs.h"
 #include "receiver_connect.h"
+#include "data_relay.h"
+#include "receiver_def.h"
+#include "nvs_config.h"
 extern "C" {
 #include "receiver_usb.h"
 }
@@ -69,7 +72,10 @@ static void inspect_advertisement(const struct ble_gap_disc_desc *disc)
         return;
     }
     // 按值保存地址，广播回调返回后不依赖 disc 的生命周期。
-    ble_device_list.push_back(disc->addr);
+    {
+        std::lock_guard<std::mutex> lock(scan_mutex);
+        ble_device_list.push_back(disc->addr);
+    }
 
     // 显式打包类型和原始 MAC，避免结构体填充影响协议，不反转地址字节。
     uint8_t address[1 + sizeof(disc->addr.val)];
@@ -88,10 +94,46 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg)
         inspect_advertisement(&event->disc);
         break;
     case BLE_GAP_EVENT_DISC_COMPLETE: {
+        // 与扫描线程的清空操作互斥，后续只访问本轮结果快照。
+        std::vector<ble_addr_t> devices;
+        {
+            std::lock_guard<std::mutex> lock(scan_mutex);
+            devices = ble_device_list;
+        }
         ESP_LOGI(TAG, "Scan completed; reason=%d senders=%u",
-                 event->disc_complete.reason, (unsigned)ble_device_list.size());
+                 event->disc_complete.reason, (unsigned)devices.size());
         uint8_t status = RECEIVER_HID_SCAN_COMPLETED;
         receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+
+        system_state_lock();
+        const bool disconnected = system_state_get()->ble_conn_handle == BLE_HS_CONN_HANDLE_NONE;
+        system_state_unlock();
+        if (!disconnected || devices.empty()) {
+            break;
+        }
+
+        // 历史地址不可用或不在本轮结果中时，默认选择首个匹配设备。
+        ble_addr_t address = devices.front();
+        ble_addr_t last_address = {};
+        const esp_err_t rc = NVS_CONFIG_READ(ble_mac, &last_address, sizeof(last_address));
+        if (rc == ESP_OK) {
+            for (const auto &device : devices) {
+                if (same_address(&device, &last_address)) {
+                    address = device;
+                    break;
+                }
+            }
+        } else {
+            ESP_LOGW(TAG, "Failed to read last BLE address; rc=%d", rc);
+        }
+
+        // 回调只投递事件，可能等待断开的连接操作由事件线程执行。
+        system_state_lock();
+        system_state_get()->await_ble_mac = address;
+        system_state_unlock();
+        if (!data_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
+            ESP_LOGW(TAG, "Auto connection event enqueue failed");
+        }
         break;
     }
     default:
@@ -106,7 +148,10 @@ static int ble_scan_once(uint32_t duration_ms)
         return BLE_HS_EINVAL;
     }
     // 每次扫描请求清除上一轮地址，保持用户指定的按轮保存逻辑。
-    ble_device_list.clear();
+    {
+        std::lock_guard<std::mutex> lock(scan_mutex);
+        ble_device_list.clear();
+    }
     uint8_t own_addr_type;
     int rc = ble_hs_id_infer_auto(0, &own_addr_type);
     if (rc == 0) {
@@ -140,6 +185,10 @@ static void scan_task(void)
         const int rc = ble_scan_once(2500);
         uint8_t status = rc == 0 ? RECEIVER_HID_SCAN_STARTED : RECEIVER_HID_SCAN_FAILED;
         receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+        {
+            std::lock_guard<std::mutex> request_lock(scan_mutex);
+            scan_requested = false; // 如果在扫描期间手动申请扫描，忽略此次申请
+        }
     }
 }
 
