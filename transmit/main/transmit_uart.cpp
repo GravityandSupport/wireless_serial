@@ -15,7 +15,6 @@
 #include "../../receive/main/safe_thread.h"
 #include "sdkconfig.h"
 #include "data_relay.h"
-#include "system_state.h"
 #include "soc/uart_reg.h"
 #include "soc/gpio_reg.h"
 #include "soc/gpio_sig_map.h"
@@ -47,18 +46,7 @@ static esp_err_t uart_apply_requested_config(const uart_config_t *config)
         err = uart_apply_settings(config);
         if (err == ESP_OK) {
             active_config = *config;
-            // 只在硬件整组参数成功应用后发布，失败及回滚不改变全局参数。
-            system_state_lock();
-            system_state_t *state = system_state_get();
-            state->baud_rate = config->baud_rate;
-            state->data_bits = (uint8_t)config->data_bits + 5;
-            state->stop_bits = config->stop_bits == UART_STOP_BITS_1 ? BLE_CONFIG_STOP_BITS_1 :
-                               config->stop_bits == UART_STOP_BITS_1_5 ? BLE_CONFIG_STOP_BITS_1_5 :
-                               BLE_CONFIG_STOP_BITS_2;
-            state->parity = config->parity == UART_PARITY_ODD ? BLE_CONFIG_PARITY_ODD :
-                            config->parity == UART_PARITY_EVEN ? BLE_CONFIG_PARITY_EVEN :
-                            BLE_CONFIG_PARITY_NONE;
-            system_state_unlock();
+            // 全局参数保存最新接收值，不用本次旧快照回写，避免覆盖排空 TX 期间的新配置。
         } else {
             // 避免 setter 中途失败后长期留下半套配置；回滚仍失败时必须显式记录。
             const esp_err_t rollback = uart_apply_settings(&active_config);

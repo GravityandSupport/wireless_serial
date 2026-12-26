@@ -14,6 +14,7 @@
 #include "system_state.h"
 #include "wifi_station.h"
 #include "transmit_config.h"
+#include "../../common/ble_config.h"
 #include "../../receive/main/ThreadSafeBoundedQueue.h"
 #include "../../receive/main/safe_thread.h"
 
@@ -138,15 +139,50 @@ static void handle_start_sta(void)
     if (err != ESP_OK) ESP_LOGW(TAG, "STA connection request failed: %s", esp_err_to_name(err));
 }
 
+static void handle_uart_config_received(void)
+{
+    system_state_lock();
+    const system_state_t *state = system_state_get();
+    const uint32_t baud_rate = state->baud_rate;
+    const uint8_t data_bits = state->data_bits;
+    const uint8_t stop_bits = state->stop_bits;
+    const uint8_t parity = state->parity;
+    system_state_unlock();
+    // 参数读取为同一快照；解锁后再等待 TX 排空和应用，避免阻塞后续 BLE 参数更新。
+    const esp_err_t err = transmit_uart_request_config(baud_rate, data_bits, stop_bits, parity);
+    if (err != ESP_OK) ESP_LOGW(TAG, "UART configuration request failed: %s", esp_err_to_name(err));
+}
+
 static void handle_send_endpoint(void)
 {
     system_state_lock();
     system_state_t *state = system_state_get();
-
     if (state->local_port == 0) state->local_port = static_cast<uint16_t>(1000 + esp_random() % 9000);
+    const uint16_t port = state->local_port;
+    char local_ip[16];
+    memcpy(local_ip, state->local_ip, sizeof(local_ip));
     system_state_unlock();
-    
-    transmit_config_send_endpoint(); 这个不对，不要这样使用
+
+    struct in_addr ip = {};
+    if (inet_pton(AF_INET, local_ip, &ip) != 1 || ip.s_addr == htonl(INADDR_ANY)) return;
+    uint8_t data[4];
+    memcpy(data, &ip.s_addr, sizeof(data));
+    // 普通事件线程直接发送并等待；IP 确认成功后才发送端口，不在 NimBLE 回调阻塞。
+    if (!transmit_config_write(BLE_CONFIG_FUNC_IPV4, data, sizeof(data))) {
+        ESP_LOGW(TAG, "IPv4 indication failed");
+        return;
+    }
+    data[0] = 0;
+    data[1] = 0;
+    data[2] = static_cast<uint8_t>(port >> 8);
+    data[3] = static_cast<uint8_t>(port);
+    if (!transmit_config_write(BLE_CONFIG_FUNC_UDP_PORT, data, sizeof(data))) {
+        ESP_LOGW(TAG, "Port indication failed");
+        return;
+    }
+    if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
+        ESP_LOGW(TAG, "UDP start event queue full");
+    }
 }
 
 static void handle_start_udp(void)
@@ -211,6 +247,7 @@ static void event_task(void)
             handle_send_endpoint();
             break;
         case TRANSMIT_EVENT_UART_CONFIG_RECEIVED:
+            handle_uart_config_received();
             break;
         case TRANSMIT_EVENT_START_UDP:
             handle_start_udp();

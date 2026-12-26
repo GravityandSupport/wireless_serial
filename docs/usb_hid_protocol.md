@@ -466,3 +466,17 @@ START_UDP 串行回收两个旧 I/O 线程后关闭旧 socket，创建非阻塞 
 fd 和目标地址按值传入收发线程，不再通过全局 socket/目标变量共享；业务队列及 UART→UDP 在途包保留。
 端点参数未齐或 Wi-Fi 未就绪时等待下一启动事件；绑定失败显式记录，不改成对端未知的端口。
 因此 local_port 为预选/已上报端口，不能单凭非零判断 UDP 已成功绑定。仍需真机验证时序和双向压力。
+
+
+### 发送端 indication 改为同步结果等待
+
+本节覆盖上文旧 callout/phase 上报机制，帧格式和字节序不变。普通事件线程通过
+transmit_ble_send_data(value_handle, data, length) 同步发送完整 ATT 值；接口复用 KeyWaitQueue，
+BLE_GAP_EVENT_NOTIFY_TX 回调按当前连接/特征匹配等待项，status=0 不结束等待，BLE_HS_EDONE
+发布成功，其他非零终态发布失败，断连同样发布失败。回调可先于 pop 到达，结果独占消费。
+
+单次结果等待最多 300 ms（不含发送串行锁等待），失败或超时返回 false，不额外自动重发。
+超时不取消底层 indication；由于 NOTIFY_TX 没有用户自定义序号，在迟到终态或断连前拒绝新提交，
+避免旧确认完成下一笔。此同步接口不能在 NimBLE 主机任务、回调或 ISR 调用。
+endpoint 事件直接依次发送 IP 帧和端口帧，每次检查返回值，两次成功才投递 START_UDP；
+旧 transmit_config_send_endpoint、主机队列转发及 callout 上报状态机已移除。

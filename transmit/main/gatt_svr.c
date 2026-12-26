@@ -279,7 +279,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             system_state_lock();
             system_state_get()->remote_port = (uint16_t)strtoul(text, NULL, 10);
             system_state_unlock();
-            if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) return BLE_ATT_ERR_INSUFFICIENT_RES;
+            if (!data_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) return BLE_ATT_ERR_INSUFFICIENT_RES;
 
             ESP_LOGI(TAG, "Port set to: %s", text);
             return 0;
@@ -355,7 +355,6 @@ gatt_svr_init(void)
     }
     snprintf(gatt_svr_mac, sizeof(gatt_svr_mac), MACSTR, MAC2STR(mac));
 
-    transmit_config_init();
     ble_svc_gap_init();
     ble_svc_gatt_init();
     ble_svc_ans_init();

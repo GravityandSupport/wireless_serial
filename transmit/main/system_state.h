@@ -22,7 +22,7 @@ typedef struct {
     uint16_t ble_wifi_password_handle;
     uint16_t ble_config_handle;
 
-    /* 当前成功应用的 UART 参数，停止位和校验位沿用 BLE/USB CDC 编码。 */
+    /* 最新收到的待应用 UART 参数，事件线程快照后校验并应用；停止位和校验位沿用 BLE/USB CDC 编码。 */
     uint32_t baud_rate;
     uint8_t data_bits; /* 5..8 位。 */
     uint8_t stop_bits; /* 0=1 位、1=1.5 位、2=2 位。 */

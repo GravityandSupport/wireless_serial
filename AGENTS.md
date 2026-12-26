@@ -1,5 +1,16 @@
 # 项目记忆
 
+## 发送端 indication 同步等待（覆盖下文旧 callout 上报状态机）
+
+- transmit_config.c 保留文件名，CMake 按 C++ 编译以复用 receive/main/KeyWaitQueue.h，对外仍为 C 接口。
+- transmit_ble_send_data(handle, data, length) 由普通任务调用，串行提交 indication 后按键独占 pop，
+  本次结果等待 300 ms；NOTIFY_TX 的 0 状态不是确认，EDONE push 成功，其余非零终态 push 失败。
+  断连也唤醒失败；超时不取消底层发送，迟到终态/断连前保留 pending、拒绝新提交以防串单。
+- 删除 transmit_config_send_endpoint 和旧 callout/phase 状态机；data_relay 的 endpoint 事件直接
+  组帧并调用通用发送函数，IP 确认成功才发送端口，均成功后投递 START_UDP。
+  不能从 NimBLE 主机任务/回调调用同步发送函数；失败返回调用者，不额外自动重发。
+- tests/run_transmit_endpoint_test.py 使用真实等待队列，验证终态、超时/迟到结果、断连与 IP/端口顺序。
+
 ## 发送端 endpoint 与 UDP 事件（2026-12-26，覆盖下文旧端点生命周期）
 
 - TRANSMIT_EVENT_SEND_ENDPOINT 首次随机选择四位 local_port，重复事件复用；不把端口写入 local_ip。

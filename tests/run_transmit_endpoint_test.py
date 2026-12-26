@@ -1,4 +1,4 @@
-"""发送端端点事件回归：真实 BLE 上报和 GATT 分支，受控 NimBLE 队列/确认。"""
+"""发送端同步 indication 回归：真实 KeyWaitQueue、NOTIFY_TX 分支及端点发送函数。"""
 from pathlib import Path
 import ast
 import subprocess
@@ -46,85 +46,104 @@ int ble_gatts_indicate_custom(uint16_t,uint16_t,os_mbuf *);
 int ble_hs_mbuf_to_flat(os_mbuf *,void *,size_t,void *);
 int os_mbuf_append(os_mbuf *,const void *,size_t);
 '''
-headers['nimble/nimble_port.h'] = r'''#pragma once
-struct ble_npl_event {void (*callback)(ble_npl_event *);bool queued;};
-struct ble_npl_eventq {};
-struct ble_npl_callout {};
-ble_npl_eventq *nimble_port_get_dflt_eventq();
-void ble_npl_event_init(ble_npl_event *,void (*)(ble_npl_event *),void *);
-void ble_npl_eventq_put(ble_npl_eventq *,ble_npl_event *);
-void ble_npl_callout_init(ble_npl_callout *,ble_npl_eventq *,void (*)(ble_npl_event *),void *);
-int ble_npl_callout_reset(ble_npl_callout *,unsigned);
-unsigned ble_npl_time_ms_to_ticks32(unsigned);
-'''
-gatt = (root / 'transmit/main/gatt_svr.c').read_text()
-gatt = gatt[gatt.index('/* Copy the complete mbuf chain'):gatt.index('void\ngatt_svr_register_cb')]
-harness = r'''
+relay = (root / 'transmit/main/data_relay.cpp').read_text()
+endpoint = relay[relay.index('static void handle_send_endpoint'):relay.index('static void handle_start_udp')]
+harness = r"""
 #include <cassert>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+#include <arpa/inet.h>
 #include "system_state.h"
 #include "data_relay.h"
-#include "host/ble_hs.h"
-#include "nimble/nimble_port.h"
-static system_state_t state={};static bool locked;
+#include "transmit_config.h"
+static system_state_t state={};
+static std::mutex state_mutex;
+static thread_local bool locked;
 extern "C" system_state_t *system_state_get(){assert(locked);return &state;}
-extern "C" void system_state_lock(){assert(!locked);locked=true;}
-extern "C" void system_state_unlock(){assert(locked);locked=false;}
+extern "C" void system_state_lock(){state_mutex.lock();assert(!locked);locked=true;}
+extern "C" void system_state_unlock(){assert(locked);locked=false;state_mutex.unlock();}
 static bool queue_full;
 static std::vector<uint8_t> events;
 extern "C" bool data_relay_event_push(uint8_t event){assert(!locked);if(queue_full)return false;events.push_back(event);return true;}
 extern "C" esp_err_t transmit_uart_request_config(uint32_t,uint8_t,uint8_t,uint8_t){return ESP_OK;}
-static std::vector<ble_npl_event *> host_events;
-static ble_npl_eventq host_queue;
-ble_npl_eventq *nimble_port_get_dflt_eventq(){return &host_queue;}
-void ble_npl_event_init(ble_npl_event *e,void (*cb)(ble_npl_event *),void *){e->callback=cb;e->queued=false;}
-void ble_npl_eventq_put(ble_npl_eventq *,ble_npl_event *e){if(!e->queued){e->queued=true;host_events.push_back(e);}}
-void ble_npl_callout_init(ble_npl_callout *,ble_npl_eventq *,void (*)(ble_npl_event *),void *){}
-int ble_npl_callout_reset(ble_npl_callout *,unsigned){return 0;}
-unsigned ble_npl_time_ms_to_ticks32(unsigned v){return v;}
-os_mbuf *ble_hs_mbuf_from_flat(const void *p,size_t n){auto b=(const uint8_t*)p;return new os_mbuf{{b,b+n}};}
+static void ack(int status,uint16_t conn=0,uint16_t attr=42,bool indication=true){
+ ble_gap_event e={};e.type=BLE_GAP_EVENT_NOTIFY_TX;e.notify_tx={conn,attr,indication,status};transmit_config_gap_event(&e);
+}
+static std::mutex indications_mutex;
 static std::vector<std::vector<uint8_t>> indications;
+static std::atomic<int> mode{0},submit_error{0};
+static std::atomic<bool> flat_failure{false};
+os_mbuf *ble_hs_mbuf_from_flat(const void *p,size_t n){
+ if(flat_failure)return nullptr;
+ auto om=new os_mbuf;if(n){auto b=(const uint8_t*)p;om->data.assign(b,b+n);}return om;
+}
 int ble_gatts_indicate_custom(uint16_t conn,uint16_t handle,os_mbuf *om){
- assert(!locked && conn==0 && handle==42);indications.push_back(om->data);delete om;return 0;
+ assert(!locked && conn==0 && handle==42);
+ {std::lock_guard<std::mutex> lock(indications_mutex);indications.push_back(om->data);}
+ delete om;
+ // 同步回调覆盖回调先于发送函数 pop 的顺序。
+ if(mode==1)ack(BLE_HS_EDONE);else if(mode==2)ack(77);
+ return submit_error;
 }
 int ble_hs_mbuf_to_flat(os_mbuf *om,void *out,size_t max,void *){if(om->data.size()>max)return -1;memcpy(out,om->data.data(),om->data.size());return 0;}
 int os_mbuf_append(os_mbuf *om,const void *data,size_t n){auto p=(const uint8_t*)data;om->data.insert(om->data.end(),p,p+n);return 0;}
 #include "CONFIG_SOURCE"
-struct TestUuid {int u;};
-static TestUuid gatt_svr_device_type_uuid{1},gatt_svr_mac_uuid{2},gatt_svr_ipv4_uuid{3},
- gatt_svr_port_uuid{4},gatt_svr_wifi_ssid_uuid{5},gatt_svr_wifi_password_uuid{6};
-static const char *gatt_svr_device_type="esp_transmit", *gatt_svr_mac="mock";
-static int ble_uuid_cmp(const ble_uuid_t *a,const ble_uuid_t *b){return *a-*b;}
-GATT_SOURCE
-static void drain_host(){while(!host_events.empty()){auto e=host_events.front();host_events.erase(host_events.begin());e->queued=false;e->callback(e);}}
-static void ack(int status){ble_gap_event e={};e.type=BLE_GAP_EVENT_NOTIFY_TX;e.notify_tx={0,42,true,status};transmit_config_gap_event(&e);}
-static int write_port(const std::string &text){os_mbuf om{{text.begin(),text.end()}};TestChr chr{&gatt_svr_port_uuid.u};ble_gatt_access_ctxt c{BLE_GATT_ACCESS_OP_WRITE_CHR,&om,&chr};return gatt_svc_access(0,0,&c,nullptr);}
+uint32_t esp_random(){return 4231;}
+ENDPOINT_SOURCE
+static size_t calls(){std::lock_guard<std::mutex> lock(indications_mutex);return indications.size();}
+template<class F> static void until(F condition){
+ auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+ while(!condition()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+}
+static void connect(){ble_gap_event e={};e.type=BLE_GAP_EVENT_CONNECT;e.connect={0,0};transmit_config_gap_event(&e);}
 int main(){
  state.ble_conn_handle=BLE_HS_CONN_HANDLE_NONE;state.ble_config_handle=42;
- transmit_config_init();ble_gap_event e={};e.type=BLE_GAP_EVENT_CONNECT;e.connect={0,0};transmit_config_gap_event(&e);
- e={};e.type=BLE_GAP_EVENT_SUBSCRIBE;e.subscribe={0,42,true,false};transmit_config_gap_event(&e);
- state.wifi_connected=true;strcpy(state.local_ip,"127.0.0.1");
- report_endpoint(nullptr);assert(events==std::vector<uint8_t>{TRANSMIT_EVENT_SEND_ENDPOINT});assert(indications.empty());
- state.local_port=5231;transmit_config_send_endpoint();assert(indications.empty());drain_host();report_endpoint(nullptr);
- assert(indications.size()==1 && indications[0]==(std::vector<uint8_t>{'B','L','E',BLE_CONFIG_FUNC_IPV4,4,127,0,0,1}));
- report_endpoint(nullptr);assert(indications.size()==1);ack(0);report_endpoint(nullptr);assert(indications.size()==1);
- ack(BLE_HS_EDONE);report_endpoint(nullptr);
- assert(indications.size()==2 && indications[1]==(std::vector<uint8_t>{'B','L','E',BLE_CONFIG_FUNC_UDP_PORT,4,0,0,0x14,0x6f}));
- assert(events.size()==1);ack(99);report_endpoint(nullptr);assert(indications.size()==3 && indications[1]==indications[2]);
- ack(BLE_HS_EDONE);queue_full=true;report_endpoint(nullptr);assert(events.size()==1 && report_requested);
- queue_full=false;report_endpoint(nullptr);assert(events.back()==TRANSMIT_EVENT_START_UDP && !report_requested);
- size_t n=events.size();report_endpoint(nullptr);assert(events.size()==n && indications.size()==3);
- // 掉线通过事件回收 UDP；端口写入只更新状态并投递，不直接执行 socket 操作。
- state.wifi_connected=false;report_endpoint(nullptr);assert(events.size()==n+1 && events.back()==TRANSMIT_EVENT_START_UDP);
- n=events.size();assert(write_port("0")!=0 && write_port("65536")!=0 && events.size()==n);
- assert(write_port("4321")==0 && state.remote_port==4321 && events.back()==TRANSMIT_EVENT_START_UDP);
- queue_full=true;assert(write_port("5432")==BLE_ATT_ERR_INSUFFICIENT_RES && state.remote_port==5432);
- puts("PASS: BLE IP/port order and ACK gate, retry/queue-full, UDP trigger, inline GATT port event");
+ transmit_config_init();uint8_t bytes[]={1,2,3};
+ assert(!transmit_ble_send_data(42,bytes,3) && calls()==0);connect();
+ assert(!transmit_ble_send_data(0,bytes,3));assert(!transmit_ble_send_data(42,nullptr,1));
+ assert(!transmit_ble_send_data(42,bytes,BLE_CONFIG_FRAME_MAX+1) && calls()==0);
+ flat_failure=true;assert(!transmit_ble_send_data(42,bytes,3));flat_failure=false;
+ submit_error=9;assert(!transmit_ble_send_data(42,bytes,3));submit_error=0;
+ mode=1;assert(transmit_ble_send_data(42,bytes,3));assert(transmit_ble_send_data(42,nullptr,0));
+ // 非终态、其他连接/句柄以及 notification 不能唤醒当前 indication。
+ mode=0;size_t n=calls();bool result=false;std::atomic<bool> done{false};
+ std::thread sender([&]{result=transmit_ble_send_data(42,bytes,3);done=true;});until([&]{return calls()==n+1;});
+ ack(0);ack(BLE_HS_EDONE,1);ack(BLE_HS_EDONE,0,43);ack(BLE_HS_EDONE,0,42,false);
+ std::this_thread::sleep_for(std::chrono::milliseconds(20));assert(!done);
+ ack(BLE_HS_EDONE);sender.join();assert(result);
+ mode=2;assert(!transmit_ble_send_data(42,bytes,3));
+ // 超时不取消底层 indication；旧终态到达前禁止新提交，旧成功不能完成下一笔。
+ mode=0;n=calls();auto start=std::chrono::steady_clock::now();assert(!transmit_ble_send_data(42,bytes,3));
+ assert(std::chrono::steady_clock::now()-start>=std::chrono::milliseconds(250));
+ assert(calls()==n+1 && !transmit_ble_send_data(42,bytes,3) && calls()==n+1);
+ ack(BLE_HS_EDONE);n=calls();done=false;
+ std::thread next([&]{result=transmit_ble_send_data(42,bytes,3);done=true;});until([&]{return calls()==n+1;});
+ std::this_thread::sleep_for(std::chrono::milliseconds(20));assert(!done);ack(77);next.join();assert(!result);
+ // 断连明确发布失败，立即结束等待；新连接能够继续发送。
+ n=calls();std::thread disconnected([&]{result=transmit_ble_send_data(42,bytes,3);});until([&]{return calls()==n+1;});
+ ble_gap_event e={};e.type=BLE_GAP_EVENT_DISCONNECT;transmit_config_gap_event(&e);disconnected.join();assert(!result);
+ assert(!transmit_ble_send_data(42,bytes,3));connect();mode=1;
+ bool first=false,second=false;std::thread a([&]{first=transmit_ble_send_data(42,bytes,3);});
+ std::thread b([&]{second=transmit_ble_send_data(42,bytes,3);});a.join();b.join();assert(first && second);
+ // 实际端点处理函数先发送 IP 并 pop，成功后才发送端口；两帧完成后再推送 UDP 事件。
+ system_state_lock();strcpy(state.local_ip,"127.0.0.1");state.local_port=0;system_state_unlock();
+ mode=0;n=calls();events.clear();std::thread endpoint_sender(handle_send_endpoint);
+ until([&]{return calls()==n+1;});assert(events.empty());ack(BLE_HS_EDONE);
+ until([&]{return calls()==n+2;});assert(events.empty());ack(BLE_HS_EDONE);endpoint_sender.join();
+ assert(events==std::vector<uint8_t>{TRANSMIT_EVENT_START_UDP});
+ {std::lock_guard<std::mutex> lock(indications_mutex);
+  assert(indications[n]==(std::vector<uint8_t>{'B','L','E',BLE_CONFIG_FUNC_IPV4,4,127,0,0,1}));
+  assert(indications[n+1]==(std::vector<uint8_t>{'B','L','E',BLE_CONFIG_FUNC_UDP_PORT,4,0,0,0x14,0x6f}));}
+ mode=2;events.clear();handle_send_endpoint();assert(events.empty());
+ puts("PASS: real KeyWaitQueue push/pop, terminal ACK/error, timeout/late ACK, disconnect, serial sends, IP/port ordering");
 }
-'''.replace('CONFIG_SOURCE', str(root / 'transmit/main/transmit_config.c')).replace('GATT_SOURCE', gatt)
-with tempfile.TemporaryDirectory(prefix='transmit-endpoint-') as directory:
+""".replace('CONFIG_SOURCE', str(root / 'transmit/main/transmit_config.c')).replace('ENDPOINT_SOURCE', endpoint)
+with tempfile.TemporaryDirectory(prefix='transmit-sendwait-') as directory:
     temp = Path(directory)
     for name, content in headers.items():
         path = temp / name

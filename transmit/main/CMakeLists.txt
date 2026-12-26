@@ -6,7 +6,7 @@ set(srcs "main.c"
          "wifi_station.c"
          "data_relay.cpp"
          "transmit_uart.cpp"
-         "transmit_config.c"
+         "transmit_config.cpp"
          "../../receive/main/safe_thread.cpp")
 
 idf_component_register(SRCS "${srcs}"
