@@ -113,8 +113,6 @@ static void uart_receive_task(void)
         fd_set reads;
         FD_ZERO(&reads);
         FD_SET(uart_fd, &reads);
-        /* 每轮重建集合；等待由 UART 驱动中断唤醒，不轮询字节。 */
-        // 有限等待允许停止线程；只有可读后才进入 RX 锁，不阻塞参数切换。
         struct timeval timeout = {0, 20000};
         int ready = select(uart_fd + 1, &reads, NULL, NULL, &timeout);
         if (ready < 0) {

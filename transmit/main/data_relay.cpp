@@ -25,8 +25,8 @@ static DataQueue uart_data_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPo
 static DataQueue udp_data_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPolicy::Drop);
 
 // 事件编号逐条保存；满时丢新事件，不覆盖待处理事件。
-static ThreadSafeBoundedQueue<uint8_t> event_queue(
-    10, ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
+static DataQueue event_queue(10, ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
+
 static SafeThread event_thread;
 static SafeThread uart_receive_thread;
 static SafeThread udp_receive_thread;
@@ -68,6 +68,7 @@ extern "C" bool data_relay_udp_push(const uint8_t *data, size_t length)
     }
     return udp_data_queue.push(std::vector<uint8_t>(data, data + length));
 }
+
 static void uart_send_task(void)
 {
     std::vector<uint8_t> packet;
@@ -75,16 +76,7 @@ static void uart_send_task(void)
         if (!udp_data_queue.timed_pop(packet, 20)) {
             continue;
         }
-        size_t offset = 0;
-        while (uart_send_thread.isRunning() && offset < packet.size()) {
-            size_t written = 0;
-            const esp_err_t err = transmit_uart_send(packet.data() + offset, packet.size() - offset, &written);
-            // 只续传实际未发送的后缀；无进展时也延时，避免异常驱动造成忙循环。
-            offset += written;
-            if (err != ESP_OK || written == 0) {
-                SafeThread::msDelay(20);
-            }
-        }
+        transmit_uart_send(packet.data(), packet.size(), NULL);
     }
 }
 
