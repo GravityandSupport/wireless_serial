@@ -8,8 +8,13 @@
   转发每方向队列容量 10、每条上限仍为 64/1024，满时丢新包；在途包失败持续重试，UART 仅续传后缀。
 - transmit_uart.cpp 替代 .c，接收及配置应用也改用 SafeThread，配置队列容量仍为 4；
   参数范围、Mark/Space 拒绝、TX→RX 锁顺序、TX 排空与 setter 失败回滚保持原语义。
-- Wi-Fi API/类型统一 transmit_wifi_* / TRANSMIT_WIFI_*，保留 CONFIG_RECEIVE_WIFI_* 配置键。
-  凭据成对应用与有限重连仍由默认 Wi-Fi 事件循环串行处理，不再额外增加控制事件线程。
+- Wi-Fi STA 于 2026-12-26 按伪代码重构：凭据统一放在发送端 system_state_t.ssid/pass，
+  BLE 的 SSID/密码分支直接校验并保存，不增加凭据处理函数；密码写入后投递 TRANSMIT_EVENT_WIFI_STA。
+  app_main 调用 transmit_wifi_init 初始化并启动驱动，不连接；事件线程快照凭据后调用
+  transmit_wifi_start(ssid, pass)，仅 disconnect/set_config/connect，不调用 esp_wifi_start/stop。
+  删除私有凭据、存取/状态查询接口及自定义 ESP Wi-Fi 事件。
+  默认 Wi-Fi/IP 事件更新全局 wifi_connected/wifi_has_ip/local_ip，保留有限重连；状态和重试计数使用系统状态锁，
+  保留 CONFIG_RECEIVE_WIFI_* 配置键。中继等到有 IP 才创建 socket；UDP 只维护 local_port。
 - BLE 配置宏提到 common/ble_config.h，receiver_def.h 包含公共头保留兼容；线协议不变。
   transmit_config.c 保留 NimBLE 线程内的 indication 状态和先 IP 后端口确认顺序。
 - 当前两端实际源码为裸 UDP，本次不恢复 KCP；下文旧 KCP 迁移记录不代表当前实现。

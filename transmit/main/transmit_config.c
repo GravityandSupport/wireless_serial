@@ -1,8 +1,9 @@
 #include "transmit_config.h"
 #include "nimble/nimble_port.h"
-#include "wifi_station.h"
+#include "lwip/inet.h"
 #include "data_relay.h"
 #include "transmit_uart.h"
+#include "system_state.h"
 #include "esp_log.h"
 #include <string.h>
 #include "../../common/ble_config.h"
@@ -24,9 +25,7 @@ static void ble_config_write_u32(uint8_t data[4], uint32_t number)
     data[3] = (uint8_t)number;
 }
 
-uint16_t transmit_config_handle;
 static struct ble_npl_callout report_callout;
-static uint16_t connection = BLE_HS_CONN_HANDLE_NONE;
 static bool subscribed, pending;
 /* 仅在上帧 indication 获得 ATT 确认后推进；资源不足则后续 callout 重试。 */
 static unsigned phase;
@@ -37,22 +36,29 @@ static uint16_t value_length;
 
 static void report_endpoint(struct ble_npl_event *event)
 {
-    transmit_wifi_status_t wifi;
-    uint16_t port = data_relay_local_port();
-    bool ready = transmit_wifi_get_status(&wifi) == ESP_OK && wifi.has_ip && port != 0;
+    system_state_lock();
+    const uint16_t connection = system_state_get()->ble_conn_handle;
+    const uint16_t transmit_config_handle = system_state_get()->ble_config_handle;
+    const uint16_t port = system_state_get()->local_port;
+    const bool has_ip = system_state_get()->wifi_has_ip;
+    char local_ip[16];
+    memcpy(local_ip, system_state_get()->local_ip, sizeof(local_ip));
+    system_state_unlock();
+    struct in_addr ip = {0};
+    bool ready = has_ip && port != 0 && inet_aton(local_ip, &ip) != 0;
     if (!pending) {
         if (!ready) {
             phase = 0; reported_ip = 0; reported_port = 0;
-        } else if (wifi.ip.addr != reported_ip || port != reported_port) {
+        } else if (ip.s_addr != reported_ip || port != reported_port) {
             /* 对同一快照先上报 IP，再上报端口；地址变化会重新发送两帧。 */
-            reported_ip = wifi.ip.addr; reported_port = port; phase = 0;
+            reported_ip = ip.s_addr; reported_port = port; phase = 0;
         }
         if (ready && subscribed && connection != BLE_HS_CONN_HANDLE_NONE && phase < 2) {
             uint8_t data[4];
             uint8_t function;
             if (phase == 0) {
                 function = BLE_CONFIG_FUNC_IPV4;
-                /* esp_ip4_addr_t.addr 已为网络序，复制内存即得到四个地址字节。 */
+                /* 解析后的地址已为网络序，复制内存即得到四个地址字节。 */
                 memcpy(data, &reported_ip, sizeof(data));
             } else {
                 function = BLE_CONFIG_FUNC_UDP_PORT;
@@ -92,16 +98,24 @@ void transmit_config_init(void)
 
 void transmit_config_gap_event(struct ble_gap_event *event)
 {
+    system_state_lock();
+    const uint16_t connection = system_state_get()->ble_conn_handle;
+    const uint16_t transmit_config_handle = system_state_get()->ble_config_handle;
+    system_state_unlock();
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT: // 蓝牙连接成功
         if (event->connect.status == 0) {
-            connection = event->connect.conn_handle;
+            system_state_lock();
+            system_state_get()->ble_conn_handle = event->connect.conn_handle;
+            system_state_unlock();
             subscribed = false; pending = false; phase = 0;
             value_length = 0;
         }
         break;
     case BLE_GAP_EVENT_DISCONNECT:
-        connection = BLE_HS_CONN_HANDLE_NONE;
+        system_state_lock();
+        system_state_get()->ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        system_state_unlock();
         subscribed = false; pending = false; phase = 0; value_length = 0;
         break;
     case BLE_GAP_EVENT_SUBSCRIBE: // 中心设备向外围设备写入CCCD描述符的值触发事件

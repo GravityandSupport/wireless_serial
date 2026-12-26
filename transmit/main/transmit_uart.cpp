@@ -15,6 +15,7 @@
 #include "../../receive/main/safe_thread.h"
 #include "sdkconfig.h"
 #include "data_relay.h"
+#include "system_state.h"
 #include "soc/uart_reg.h"
 #include "soc/gpio_reg.h"
 #include "soc/gpio_sig_map.h"
@@ -46,6 +47,18 @@ static esp_err_t uart_apply_requested_config(const uart_config_t *config)
         err = uart_apply_settings(config);
         if (err == ESP_OK) {
             active_config = *config;
+            // 只在硬件整组参数成功应用后发布，失败及回滚不改变全局参数。
+            system_state_lock();
+            system_state_t *state = system_state_get();
+            state->baud_rate = config->baud_rate;
+            state->data_bits = (uint8_t)config->data_bits + 5;
+            state->stop_bits = config->stop_bits == UART_STOP_BITS_1 ? BLE_CONFIG_STOP_BITS_1 :
+                               config->stop_bits == UART_STOP_BITS_1_5 ? BLE_CONFIG_STOP_BITS_1_5 :
+                               BLE_CONFIG_STOP_BITS_2;
+            state->parity = config->parity == UART_PARITY_ODD ? BLE_CONFIG_PARITY_ODD :
+                            config->parity == UART_PARITY_EVEN ? BLE_CONFIG_PARITY_EVEN :
+                            BLE_CONFIG_PARITY_NONE;
+            system_state_unlock();
         } else {
             // 避免 setter 中途失败后长期留下半套配置；回滚仍失败时必须显式记录。
             const esp_err_t rollback = uart_apply_settings(&active_config);
@@ -169,9 +182,7 @@ esp_err_t transmit_uart_init(void)
     esp_vfs_dev_uart_port_set_tx_line_endings(DATA_UART, ESP_LINE_ENDINGS_LF);
     
     active_config = config;
-    config_thread.set_callback(uart_config_task);
     receive_thread.set_callback(uart_receive_task);
-    config_thread.start("uart_config");
     receive_thread.start("uart_select");
     ESP_LOGI(TAG, "UART1 TX=%d RX=%d baud=%d 8N1", CONFIG_TRANSMIT_UART_TX_GPIO,
              CONFIG_TRANSMIT_UART_RX_GPIO, CONFIG_TRANSMIT_UART_BAUD_RATE);
@@ -183,18 +194,19 @@ fail:
     return err;
 }
 
-esp_err_t transmit_uart_send(const uint8_t *data, size_t length)
+esp_err_t transmit_uart_send(const uint8_t *data, size_t length, size_t *written)
 {
+    if (written != NULL) *written = 0;
     if ((data == NULL && length != 0) || length > INT_MAX) return ESP_ERR_INVALID_ARG;
     if (uart_fd < 0) return ESP_ERR_INVALID_STATE;
 
-    size_t offset = 0, written = 0;
-    int count = 3;
+    size_t offset = 0;
     while (offset < length) {
-        written = uart_write_bytes(DATA_UART, data + offset, length - offset);
+        const int count = uart_write_bytes(DATA_UART, data + offset, length - offset);
+        // 返回实际已发送前缀；失败交给中继线程续传，避免重复发送或负数转无符号。
         if (count <= 0) break;
-        offset += (size_t)written;
+        offset += (size_t)count;
     }
-
+    if (written != NULL) *written = offset;
     return offset == length ? ESP_OK : ESP_FAIL;
 }

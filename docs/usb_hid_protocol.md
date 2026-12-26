@@ -423,7 +423,7 @@ stop/start 仅关闭/重建底层 socket，保留 KCP 状态、应用队列和�
 本节以当前源码为准，覆盖上文已过时的转发实现路径及 KCP 迁移说明：当前两端实际使用裸 UDP，
 本次重构没有引入 KCP，也没有修改 HID、BLE UUID、ATT 配置数据及字节序。
 
-- 发送端 main.c 只按顺序初始化 NVS、STA、中继、UART、BLE。
+- 发送端 main.c 只按顺序初始化 NVS、全局状态、STA 驱动、中继、UART、BLE；STA 初始化不连接 AP。
   广播、GAP 回调、配对配置及 NimBLE 主机任务集中到 transmit_connect.c/.h，保留现有断连重启策略。
 - data_relay.cpp/.h 替代 udp_sender.c/.h，统一通过 data_relay_uart_push()、
   data_relay_udp_push() 复制入队，data_relay_udp_start() 更新目标，
@@ -433,7 +433,15 @@ stop/start 仅关闭/重建底层 socket，保留 KCP 状态、应用队列和�
   Wi-Fi 断开撤销端口发布并回收 socket，重连复用端口或冲突重选，业务队列和发送线程继续保留数据。
 - transmit_uart.cpp 的 UART 接收和参数应用也使用 SafeThread；参数队列容量仍为 4。
   参数校验、ATT 返回码、TX→RX 加锁、排空 TX 后使用 setter 及失败回滚语义不变。
-- 发送端 Wi-Fi 接口统一使用 transmit_wifi_*，保留原 menuconfig 配置键及凭据成对应用流程。
+- 发送端 STA 于 2026-12-26 改为 transmit_wifi_start(ssid, pass)：BLE 写 SSID 只保存到
+  system_state_t.ssid，写密码时保存 pass 并投递 TRANSMIT_EVENT_WIFI_STA；必须先有有效 SSID。
+  GATT 分支直接处理校验和保存，不调用 Wi-Fi API；队列满返回 ATT 资源不足，保留凭据供主机重试。
+  事件线程读取最新凭据快照后调用连接接口，重复事件不保证逐组保存历史凭据。
+  密码可为空（开放 AP）、8..63 字节或 64 位十六进制 PSK；SSID 为 1..32 字节。
+  app_main 调用 transmit_wifi_init() 初始化并启动 STA 驱动，不自动连接；后续 start 仅执行
+  disconnect/set_config/connect，不调用 esp_wifi_start/stop。不等待关联/DHCP，ATT 成功只代表入队。
+  凭据及连接/IP 标志统一在 system_state_t，原凭据存取和 Wi-Fi 状态查询接口、自定义事件已删除。
+  默认 Wi-Fi/IP 回调负责状态及有限重连，保留原 menuconfig 配置键；UUID、文本编码和线协议不变。
   BLE 通用配置常量统一位于 common/ble_config.h；接收端 receiver_def.h 包含该公共头，原调用入口兼容。
 - tests/run_transmit_relay_test.py 编译完整中继源文件并运行真实有界队列、SafeThread 和回环 UDP，
   检查复制/FIFO/满队列、发送失败重试、对端过滤、超长包、UART 部分发送及断网恢复。

@@ -18,6 +18,7 @@
  */
 
 #include "nvs_flash.h"
+#include "system_state.h"
 #include "wifi_station.h"
 #include "data_relay.h"
 #include "transmit_uart.h"
@@ -33,7 +34,8 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
-    transmit_wifi_start();
+    ESP_ERROR_CHECK(system_state_init());
+    ESP_ERROR_CHECK(transmit_wifi_init());
     /* 先建立中继消费线程，再开启 UART 和 BLE 生产者。 */
     ESP_ERROR_CHECK(data_relay_init());
     ESP_ERROR_CHECK(transmit_uart_init());

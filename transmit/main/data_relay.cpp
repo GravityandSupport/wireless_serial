@@ -11,8 +11,9 @@
 #include "lwip/sockets.h"
 #include "esp_log.h"
 #include "esp_random.h"
-#include "wifi_station.h"
 #include "transmit_uart.h"
+#include "system_state.h"
+#include "wifi_station.h"
 #include "../../receive/main/ThreadSafeBoundedQueue.h"
 #include "../../receive/main/safe_thread.h"
 
@@ -22,10 +23,13 @@ using DataQueue = ThreadSafeBoundedQueue<std::vector<uint8_t>>;
 static DataQueue uart_data_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPolicy::Drop);
 static DataQueue udp_data_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPolicy::Drop);
 
-// 同一把锁保护目标、已发布端口和 socket 生命周期，发送期间禁止关闭或复用 fd。
+// 锁保护已应用目标和 socket 生命周期；嵌套时先取此锁，再取系统状态锁。
 static std::mutex endpoint_mutex;
 static struct sockaddr_in target = {};
-static uint16_t local_port;
+// 事件编号逐条保存；满时丢新事件，不覆盖待处理事件。
+static ThreadSafeBoundedQueue<uint8_t> event_queue(
+    10, ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
+static SafeThread event_thread;
 static int active_socket = -1;
 static SafeThread uart_receive_thread;
 static SafeThread udp_receive_thread;
@@ -33,14 +37,18 @@ static SafeThread uart_send_thread;
 
 static bool wifi_ready(void)
 {
-    transmit_wifi_status_t status;
-    return transmit_wifi_get_status(&status) == ESP_OK && status.has_ip;
+    system_state_lock();
+    const bool ready = system_state_get()->wifi_has_ip;
+    system_state_unlock();
+    return ready;
 }
 
 extern "C" uint16_t data_relay_local_port(void)
 {
-    std::lock_guard<std::mutex> lock(endpoint_mutex);
-    return local_port;
+    system_state_lock();
+    const uint16_t port = system_state_get()->local_port;
+    system_state_unlock();
+    return port;
 }
 
 extern "C" bool data_relay_uart_push(const uint8_t *data, size_t length)
@@ -136,6 +144,11 @@ static void udp_receive_task(void)
 {
     uint16_t selected_port = 0;
     while (udp_receive_thread.isRunning()) {
+        // STA 驱动初始化不等于已经联网，取得 IP 后才创建 socket 并发布监听端口。
+        if (!wifi_ready()) {
+            SafeThread::msDelay(20);
+            continue;
+        }
         const int sock = udp_init(selected_port);
         if (sock < 0) {
             SafeThread::msDelay(100);
@@ -144,7 +157,10 @@ static void udp_receive_task(void)
         {
             std::lock_guard<std::mutex> lock(endpoint_mutex);
             active_socket = sock;
-            local_port = selected_port;
+            system_state_lock();
+            system_state_t *state = system_state_get();
+            state->local_port = selected_port;
+            system_state_unlock();
         }
         ESP_LOGI(TAG, "UDP listening on %u", static_cast<unsigned>(selected_port));
         while (udp_receive_thread.isRunning() && wifi_ready()) {
@@ -183,7 +199,9 @@ static void udp_receive_task(void)
         }
         {
             std::lock_guard<std::mutex> lock(endpoint_mutex);
-            local_port = 0;
+            system_state_lock();
+            system_state_get()->local_port = 0;
+            system_state_unlock();
             active_socket = -1;
             close(sock);
         }
@@ -202,20 +220,68 @@ extern "C" esp_err_t data_relay_udp_start(const char *target_ip, uint16_t port)
     }
     std::lock_guard<std::mutex> lock(endpoint_mutex);
     target = destination;
+    system_state_lock();
+    inet_ntop(AF_INET, &destination.sin_addr, system_state_get()->remote_ip, sizeof(system_state_get()->remote_ip));
+    system_state_get()->remote_port = port;
+    system_state_unlock();
     return ESP_OK;
+}
+
+// =======================================================================================================
+
+extern "C" bool data_relay_event_push(uint8_t event)
+{
+    return event_queue.push(event);
+}
+
+static void handle_start_sta(void)
+{
+    char ssid[TRANSMIT_WIFI_SSID_MAX_LEN + 1];
+    char pass[TRANSMIT_WIFI_PASSWORD_MAX_LEN + 1];
+    system_state_lock();
+    memcpy(ssid, system_state_get()->ssid, sizeof(ssid));
+    memcpy(pass, system_state_get()->pass, sizeof(pass));
+    system_state_unlock();
+    const esp_err_t err = transmit_wifi_start(ssid, pass);
+    memset(pass, 0, sizeof(pass));
+    if (err != ESP_OK) ESP_LOGW(TAG, "STA connection request failed: %s", esp_err_to_name(err));
+}
+
+static void event_task(void)
+{
+    uint8_t event = 0;
+    while (event_thread.isRunning()) {
+        if (!event_queue.timed_pop(event, 20)) continue;
+        // 固定事件在此分发；业务操作读取全局状态快照，不依赖生产者的缓冲区。
+        switch (event) {
+        case TRANSMIT_EVENT_SEND_ENDPOINT:
+            break;
+        case TRANSMIT_EVENT_UART_CONFIG_RECEIVED:
+            break;
+        case TRANSMIT_EVENT_START_UDP:
+            break;
+        case TRANSMIT_EVENT_WIFI_STA:
+            handle_start_sta();
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 extern "C" esp_err_t data_relay_init(void)
 {
     // 与 UART 一样只在 app_main 串行初始化一次；已启动时不替换线程回调。
-    if (uart_receive_thread.isRunning() && udp_receive_thread.isRunning() && uart_send_thread.isRunning()) {
+    if (uart_receive_thread.isRunning() && udp_receive_thread.isRunning() && uart_send_thread.isRunning() && event_thread.isRunning()) {
         return ESP_OK;
     }
+    event_thread.set_callback(event_task);
     uart_receive_thread.set_callback(uart_receive_task);
     udp_receive_thread.set_callback(udp_receive_task);
     uart_send_thread.set_callback(uart_send_task);
 
     // UDP 接收含 1025 字节栈缓冲，通过 start 直接设置线程栈预算。
+    event_thread.start("transmit_event", true, 5120);
     uart_receive_thread.start("uart_receive", true, 5120);
     udp_receive_thread.start("udp_receive", true, 5120);
     uart_send_thread.start("uart_send", true, 5120);

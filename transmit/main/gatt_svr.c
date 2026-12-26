@@ -32,6 +32,7 @@
 #include "wifi_station.h"
 #include "data_relay.h"
 #include "transmit_config.h"
+#include "system_state.h"
 #include "../../common/ble_config.h"
 
 static const char *TAG = "gatt_svr";
@@ -47,8 +48,6 @@ const ble_uuid128_t gatt_svr_svc_uuid =
  */
 static const char gatt_svr_device_type[] = "esp_transmit";
 static char gatt_svr_mac[18];
-static char gatt_svr_ipv4[16] = "0.0.0.0";
-static char gatt_svr_port[6] = "0";
 
 /* Preserve the original characteristic UUID for the hardware MAC address.
  * MAC:         33333333-2222-2222-1111-111100000000
@@ -121,7 +120,6 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
             {
                 .uuid = &gatt_svr_config_uuid.u,
                 .access_cb = transmit_config_access,
-                .val_handle = &transmit_config_handle,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_INDICATE,
             },
             { 0 },
@@ -131,12 +129,11 @@ static const struct ble_gatt_svc_def gatt_svr_svcs[] = {
 };
 
 /* Copy the complete mbuf chain, reserving space for a local NUL. */
-static int
-gatt_svr_write_text(struct os_mbuf *om, char *dst, uint16_t size)
+static int gatt_svr_write_text(struct os_mbuf *om, char *dst, uint16_t size)
 {
     uint16_t len = OS_MBUF_PKTLEN(om);
 
-    if (len == 0 || len >= size) {
+    if (len >= size) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
     if (ble_hs_mbuf_to_flat(om, dst, size - 1, NULL) != 0) {
@@ -147,40 +144,6 @@ gatt_svr_write_text(struct os_mbuf *om, char *dst, uint16_t size)
     }
     dst[len] = '\0';
     return 0;
-}
-
-/* 采用与官方 NimBLE bleprph 示例相同的 mbuf 转平坦缓冲区（flat buffer）模式。 
-* 允许开放式接入点（Open AP）使用长度为零的密码，但绝不允许 SSID 为空。 
-* GATT 模块中不保留凭据副本；凭据由 wifi_station 模块负责管理。 
-*/
-static int
-gatt_svr_write_wifi_credential(struct os_mbuf *om, bool is_ssid)
-{
-    char credential[TRANSMIT_WIFI_PASSWORD_MAX_LEN + 1] = {0};
-    uint16_t len = OS_MBUF_PKTLEN(om);
-    uint16_t max_len = is_ssid ? TRANSMIT_WIFI_SSID_MAX_LEN : TRANSMIT_WIFI_PASSWORD_MAX_LEN;
-
-    if (len > max_len || (is_ssid && len == 0)) {
-        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    }
-    if (len != 0 && ble_hs_mbuf_to_flat(om, credential, max_len, NULL) != 0) {
-        return BLE_ATT_ERR_UNLIKELY;
-    }
-    if (memchr(credential, '\0', len) != NULL) { // 不允许出现 \0 字符
-        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-    }
-    esp_err_t err = is_ssid ? transmit_wifi_set_ssid(credential)
-                           : transmit_wifi_set_password(credential);
-    credential[len] = '\0';
-    ESP_LOGI(TAG, "Setting WiFi %s: %s", is_ssid ? "SSID" : "password", credential);
-    memset(credential, 0, sizeof(credential));
-    if (err == ESP_ERR_INVALID_ARG) {
-        return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-    }
-    if (err == ESP_ERR_TIMEOUT || err == ESP_ERR_NO_MEM) {
-        return BLE_ATT_ERR_INSUFFICIENT_RES;
-    }
-    return err == ESP_OK ? 0 : BLE_ATT_ERR_UNLIKELY;
 }
 
 /* Require four decimal octets, each containing 1..3 digits and <= 255. */
@@ -236,7 +199,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
 {
     const ble_uuid_t *uuid = ctxt->chr->uuid;
     const char *value;
-    char text[sizeof(gatt_svr_ipv4)];
+    char text[16];
     int rc;
 
     (void)conn_handle;
@@ -254,9 +217,15 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
         } else if (ble_uuid_cmp(uuid, &gatt_svr_mac_uuid.u) == 0) {
             value = gatt_svr_mac;
         } else if (ble_uuid_cmp(uuid, &gatt_svr_ipv4_uuid.u) == 0) {
-            value = gatt_svr_ipv4;
+            system_state_lock();
+            strcpy(text, system_state_get()->remote_ip);
+            system_state_unlock();
+            value = text;
         } else if (ble_uuid_cmp(uuid, &gatt_svr_port_uuid.u) == 0) {
-            value = gatt_svr_port;
+            system_state_lock();
+            snprintf(text, sizeof(text), "%u", (unsigned)system_state_get()->remote_port);
+            system_state_unlock();
+            value = text;
         } else {
             return BLE_ATT_ERR_UNLIKELY;
         }
@@ -265,25 +234,41 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
 
     case BLE_GATT_ACCESS_OP_WRITE_CHR:
         if (ble_uuid_cmp(uuid, &gatt_svr_wifi_ssid_uuid.u) == 0) {
-            return gatt_svr_write_wifi_credential(ctxt->om, true);
+            char ssid[TRANSMIT_WIFI_SSID_MAX_LEN + 1];
+            rc = gatt_svr_write_text(ctxt->om, ssid, sizeof(ssid));
+            if (rc != 0) return rc;
+            system_state_lock();
+            memset(system_state_get()->ssid, 0, sizeof(system_state_get()->ssid));
+            memcpy(system_state_get()->ssid, ssid, strlen(ssid) + 1);
+            system_state_unlock();
+            return 0;
         }
         if (ble_uuid_cmp(uuid, &gatt_svr_wifi_password_uuid.u) == 0) {
-            return gatt_svr_write_wifi_credential(ctxt->om, false);
+            char pass[TRANSMIT_WIFI_PASSWORD_MAX_LEN + 1] = {0};
+            rc = gatt_svr_write_text(ctxt->om, pass, sizeof(pass));
+            if (rc != 0) return rc;
+            system_state_lock();
+            memset(system_state_get()->pass, 0, sizeof(system_state_get()->pass));
+            memcpy(system_state_get()->pass, pass, strlen(pass) + 1);
+            system_state_unlock();
+            return data_relay_event_push(TRANSMIT_EVENT_WIFI_STA) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         if (ble_uuid_cmp(uuid, &gatt_svr_ipv4_uuid.u) == 0) {
-            rc = gatt_svr_write_text(ctxt->om, text, sizeof(gatt_svr_ipv4));
+            rc = gatt_svr_write_text(ctxt->om, text, sizeof(text));
             if (rc != 0) {
                 return rc;
             }
             if (!gatt_svr_valid_ipv4(text)) {
                 return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
             }
-            strcpy(gatt_svr_ipv4, text);
-            ESP_LOGI(TAG, "IPv4 address set to: %s", gatt_svr_ipv4);
+            system_state_lock();
+            strcpy(system_state_get()->remote_ip, text);
+            system_state_unlock();
+            ESP_LOGI(TAG, "IPv4 address set to: %s", text);
             return 0;
         }
         if (ble_uuid_cmp(uuid, &gatt_svr_port_uuid.u) == 0) {
-            rc = gatt_svr_write_text(ctxt->om, text, sizeof(gatt_svr_port));
+            rc = gatt_svr_write_text(ctxt->om, text, 6);
             if (rc != 0) {
                 return rc;
             }
@@ -291,7 +276,11 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
                 return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
             }
             /* 接收端端口最后写入；更新 UART→UDP 目标，不再生成测试报文。 */
-            esp_err_t err = data_relay_udp_start(gatt_svr_ipv4, (uint16_t)strtoul(text, NULL, 10));
+            char ip[16];
+            system_state_lock();
+            strcpy(ip, system_state_get()->remote_ip);
+            system_state_unlock();
+            esp_err_t err = data_relay_udp_start(ip, (uint16_t)strtoul(text, NULL, 10));
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "Failed to start UDP sender; rc=%s", esp_err_to_name(err));
                 if (err == ESP_ERR_INVALID_ARG) {
@@ -300,8 +289,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
                 return err == ESP_ERR_NO_MEM ? BLE_ATT_ERR_INSUFFICIENT_RES
                                             : BLE_ATT_ERR_UNLIKELY;
             }
-            strcpy(gatt_svr_port, text);
-            ESP_LOGI(TAG, "Port set to: %s", gatt_svr_port);
+            ESP_LOGI(TAG, "Port set to: %s", text);
             return 0;
         }
         return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
@@ -323,13 +311,33 @@ gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg)
                     ctxt->svc.handle);
         break;
 
-    case BLE_GATT_REGISTER_OP_CHR:
+    case BLE_GATT_REGISTER_OP_CHR: {
+        // 注册时保存全部业务特征值句柄；断连不清除本机 GATT 数据库句柄。
+        const ble_uuid_t *uuid = ctxt->chr.chr_def->uuid;
+        system_state_lock();
+        system_state_t *state = system_state_get();
+        if (ble_uuid_cmp(uuid, &gatt_svr_mac_uuid.u) == 0)
+            state->ble_mac_handle = ctxt->chr.val_handle;
+        else if (ble_uuid_cmp(uuid, &gatt_svr_device_type_uuid.u) == 0)
+            state->ble_device_type_handle = ctxt->chr.val_handle;
+        else if (ble_uuid_cmp(uuid, &gatt_svr_ipv4_uuid.u) == 0)
+            state->ble_ipv4_handle = ctxt->chr.val_handle;
+        else if (ble_uuid_cmp(uuid, &gatt_svr_port_uuid.u) == 0)
+            state->ble_port_handle = ctxt->chr.val_handle;
+        else if (ble_uuid_cmp(uuid, &gatt_svr_wifi_ssid_uuid.u) == 0)
+            state->ble_wifi_ssid_handle = ctxt->chr.val_handle;
+        else if (ble_uuid_cmp(uuid, &gatt_svr_wifi_password_uuid.u) == 0)
+            state->ble_wifi_password_handle = ctxt->chr.val_handle;
+        else if (ble_uuid_cmp(uuid, &gatt_svr_config_uuid.u) == 0)
+            state->ble_config_handle = ctxt->chr.val_handle;
+        system_state_unlock();
         MODLOG_DFLT(DEBUG, "registering characteristic %s with "
                     "def_handle=%d val_handle=%d\n",
                     ble_uuid_to_str(ctxt->chr.chr_def->uuid, buf),
                     ctxt->chr.def_handle,
                     ctxt->chr.val_handle);
         break;
+    }
 
     case BLE_GATT_REGISTER_OP_DSC:
         MODLOG_DFLT(DEBUG, "registering descriptor %s with handle=%d\n",
