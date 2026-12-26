@@ -26,6 +26,9 @@ static void ble_config_write_u32(uint8_t data[4], uint32_t number)
 }
 
 static struct ble_npl_callout report_callout;
+static struct ble_npl_event report_request_event;
+/* 下列上报状态只在 NimBLE 主机任务访问，业务事件通过主机队列切入。 */
+static bool report_requested;
 static bool subscribed, pending;
 /* 仅在上帧 indication 获得 ATT 确认后推进；资源不足则后续 callout 重试。 */
 static unsigned phase;
@@ -40,20 +43,33 @@ static void report_endpoint(struct ble_npl_event *event)
     const uint16_t connection = system_state_get()->ble_conn_handle;
     const uint16_t transmit_config_handle = system_state_get()->ble_config_handle;
     const uint16_t port = system_state_get()->local_port;
-    const bool has_ip = system_state_get()->wifi_has_ip;
+    const bool has_ip = system_state_get()->wifi_connected;
     char local_ip[16];
     memcpy(local_ip, system_state_get()->local_ip, sizeof(local_ip));
     system_state_unlock();
     struct in_addr ip = {0};
-    bool ready = has_ip && port != 0 && inet_aton(local_ip, &ip) != 0;
+    const bool network_ready = has_ip && inet_aton(local_ip, &ip) != 0 && ip.s_addr != 0;
+    const bool ready = network_ready && port != 0;
+    static bool had_network;
+    if (!network_ready && had_network) {
+        // 断网时也由事件线程先停工作线程、再关闭 socket；队列和预选端口保留。
+        if (data_relay_event_push(TRANSMIT_EVENT_START_UDP)) had_network = false;
+    } else if (network_ready) {
+        had_network = true;
+    }
+    if (network_ready && subscribed && connection != BLE_HS_CONN_HANDLE_NONE &&
+        !report_requested && (phase < 2 || ip.s_addr != reported_ip || port != reported_port)) {
+        if (!data_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT))
+            ESP_LOGW("transmit_config", "Endpoint event queue full");
+    }
     if (!pending) {
         if (!ready) {
-            phase = 0; reported_ip = 0; reported_port = 0;
+            phase = 0; reported_ip = 0; reported_port = 0; report_requested = false;
         } else if (ip.s_addr != reported_ip || port != reported_port) {
             /* 对同一快照先上报 IP，再上报端口；地址变化会重新发送两帧。 */
             reported_ip = ip.s_addr; reported_port = port; phase = 0;
         }
-        if (ready && subscribed && connection != BLE_HS_CONN_HANDLE_NONE && phase < 2) {
+        if (report_requested && ready && subscribed && connection != BLE_HS_CONN_HANDLE_NONE && phase < 2) {
             uint8_t data[4];
             uint8_t function;
             if (phase == 0) {
@@ -86,12 +102,33 @@ static void report_endpoint(struct ble_npl_event *event)
             }
         }
     }
-    /* 定期核对 Wi-Fi 和实际监听端口；只在端点改变/重订阅时发帧，无周期重复上报。 */
+    if (report_requested && ready && !pending && phase >= 2) {
+        // 两帧均已获得 ATT 确认，才进入 UDP 启动；队列满时下轮继续投递。
+        if (data_relay_event_push(TRANSMIT_EVENT_START_UDP)) report_requested = false;
+    }
+    /* 只在端点改变/重订阅时触发业务事件，不周期重复发送已确认的端点。 */
     ble_npl_callout_reset(&report_callout, ble_npl_time_ms_to_ticks32(200));
+}
+
+static void request_endpoint(struct ble_npl_event *event)
+{
+    (void)event;
+    if (!report_requested) {
+        reported_ip = 0;
+        reported_port = 0;
+        phase = 0;
+        report_requested = true;
+    }
+}
+
+void transmit_config_send_endpoint(void)
+{
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &report_request_event);
 }
 
 void transmit_config_init(void)
 {
+    ble_npl_event_init(&report_request_event, request_endpoint, NULL);
     ble_npl_callout_init(&report_callout, nimble_port_get_dflt_eventq(), report_endpoint, NULL);
     ble_npl_callout_reset(&report_callout, ble_npl_time_ms_to_ticks32(200));
 }
@@ -108,7 +145,7 @@ void transmit_config_gap_event(struct ble_gap_event *event)
             system_state_lock();
             system_state_get()->ble_conn_handle = event->connect.conn_handle;
             system_state_unlock();
-            subscribed = false; pending = false; phase = 0;
+            subscribed = false; pending = false; phase = 0; report_requested = false;
             value_length = 0;
         }
         break;
@@ -116,7 +153,7 @@ void transmit_config_gap_event(struct ble_gap_event *event)
         system_state_lock();
         system_state_get()->ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         system_state_unlock();
-        subscribed = false; pending = false; phase = 0; value_length = 0;
+        subscribed = false; pending = false; phase = 0; value_length = 0; report_requested = false;
         break;
     case BLE_GAP_EVENT_SUBSCRIBE: // 中心设备向外围设备写入CCCD描述符的值触发事件
         if (event->subscribe.conn_handle == connection &&

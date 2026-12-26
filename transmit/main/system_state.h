@@ -33,7 +33,7 @@ typedef struct {
     char pass[TRANSMIT_WIFI_PASSWORD_MAX_LEN + 1];
     bool wifi_connected; /* 已关联 AP，并且已取得 IP。 */
     char local_ip[16]; /* 本机 STA 点分 IPv4；未取得 IP 时为 0.0.0.0。 */
-    uint16_t local_port; /* 已绑定监听端口，主机序；未就绪时为 0。 */
+    uint16_t local_port; /* 预选并上报的监听端口，主机序；尚未选择时为 0，绑定由 UDP 事件执行。 */
     char remote_ip[16]; /* BLE 配置的目标点分 IPv4。 */
     uint16_t remote_port; /* 目标端口，主机序；0 表示未配置。 */
 } system_state_t;

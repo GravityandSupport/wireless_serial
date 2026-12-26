@@ -275,20 +275,12 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             if (!gatt_svr_valid_port(text)) {
                 return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
             }
-            /* 接收端端口最后写入；更新 UART→UDP 目标，不再生成测试报文。 */
-            char ip[16];
+
             system_state_lock();
-            strcpy(ip, system_state_get()->remote_ip);
+            system_state_get()->remote_port = (uint16_t)strtoul(text, NULL, 10);
             system_state_unlock();
-            esp_err_t err = data_relay_udp_start(ip, (uint16_t)strtoul(text, NULL, 10));
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "Failed to start UDP sender; rc=%s", esp_err_to_name(err));
-                if (err == ESP_ERR_INVALID_ARG) {
-                    return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
-                }
-                return err == ESP_ERR_NO_MEM ? BLE_ATT_ERR_INSUFFICIENT_RES
-                                            : BLE_ATT_ERR_UNLIKELY;
-            }
+            if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) return BLE_ATT_ERR_INSUFFICIENT_RES;
+
             ESP_LOGI(TAG, "Port set to: %s", text);
             return 0;
         }
@@ -299,8 +291,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
     }
 }
 
-void
-gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg)
+void gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg)
 {
     char buf[BLE_UUID_STR_LEN];
 

@@ -1,5 +1,19 @@
 # 项目记忆
 
+## 发送端 endpoint 与 UDP 事件（2026-12-26，覆盖下文旧端点生命周期）
+
+- TRANSMIT_EVENT_SEND_ENDPOINT 首次随机选择四位 local_port，重复事件复用；不把端口写入 local_ip。
+  transmit_config_send_endpoint 切回 NimBLE 主机队列，保留 IP→端口逐帧 indication/确认顺序，
+  两帧确认后投递 TRANSMIT_EVENT_START_UDP；订阅/网络就绪仍由现有 callout 检查并触发业务事件。
+- GATT 远端端口分支校验并保存 remote_port，解锁后只投递 START_UDP，不直接启停 socket。
+- START_UDP 的 socket 仅为处理函数内静态变量；先请求并等待两个旧 I/O 线程退出，再关闭旧 fd，
+  创建非阻塞 UDP、绑定已上报的 local_port，按值把 fd 和目标 sockaddr 传入两个新线程。
+  无全局 socket/目标变量；绑定冲突显式报错，不静默换端口。参数未齐/断网时不启动 I/O。
+- 两方向业务队列保留，UART→UDP 在途包跨线程重建保留；UDP→UART 发送线程常驻。
+  local_port 现在表示预选/上报的端口，不表示已经绑定；Wi-Fi 流程本次未改。
+- tests/run_transmit_endpoint_test.py 覆盖 BLE 确认及 GATT 端口事件；
+  tests/run_transmit_event_state_test.py 用真实线程和回环 UDP 覆盖重建、在途包及绑定失败。
+
 ## 发送端框架重构（2026-12-22，当前实现覆盖旧转发路径）
 
 - 对齐接收端组织：main.c 仅初始化；BLE 广播、GAP、主机任务在 transmit_connect.c/.h；
