@@ -67,22 +67,15 @@ static void uart_receive_task(void)
         if (!uart_data_queue.timed_pop(packet, 20)) {
             continue;
         }
-        while (uart_receive_thread.isRunning()) {
-            bool submitted = false;
-            if (wifi_ready()) {
-                std::lock_guard<std::mutex> lock(endpoint_mutex);
-                if (active_socket >= 0 && target.sin_port && target.sin_addr.s_addr) {
-                    // 与接收端当前实现保持一致，发送原始 UDP；失败保留本包并读取最新目标重试。
-                    submitted = sendto(active_socket, packet.data(), packet.size(), MSG_DONTWAIT,
-                                       reinterpret_cast<const struct sockaddr *>(&target), sizeof(target)) ==
-                                static_cast<ssize_t>(packet.size());
-                }
-            }
-            if (submitted) {
-                break;
-            }
-            SafeThread::msDelay(20);
+        bool submitted = false;
+        std::lock_guard<std::mutex> lock(endpoint_mutex);
+        if (active_socket >= 0 && target.sin_port && target.sin_addr.s_addr) {
+            // 与接收端当前实现保持一致，发送原始 UDP；失败保留本包并读取最新目标重试。
+            submitted = sendto(active_socket, packet.data(), packet.size(), MSG_DONTWAIT,
+                                reinterpret_cast<const struct sockaddr *>(&target), sizeof(target)) ==
+                        static_cast<ssize_t>(packet.size());
         }
+        SafeThread::msDelay(20);
     }
 }
 
@@ -143,10 +136,6 @@ static void udp_receive_task(void)
 {
     uint16_t selected_port = 0;
     while (udp_receive_thread.isRunning()) {
-        if (!wifi_ready()) {
-            SafeThread::msDelay(100);
-            continue;
-        }
         const int sock = udp_init(selected_port);
         if (sock < 0) {
             SafeThread::msDelay(100);

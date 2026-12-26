@@ -93,7 +93,7 @@ void transmit_config_init(void)
 void transmit_config_gap_event(struct ble_gap_event *event)
 {
     switch (event->type) {
-    case BLE_GAP_EVENT_CONNECT:
+    case BLE_GAP_EVENT_CONNECT: // 蓝牙连接成功
         if (event->connect.status == 0) {
             connection = event->connect.conn_handle;
             subscribed = false; pending = false; phase = 0;
@@ -101,12 +101,10 @@ void transmit_config_gap_event(struct ble_gap_event *event)
         }
         break;
     case BLE_GAP_EVENT_DISCONNECT:
-        if (event->disconnect.conn.conn_handle == connection) {
-            connection = BLE_HS_CONN_HANDLE_NONE;
-            subscribed = false; pending = false; phase = 0; value_length = 0;
-        }
+        connection = BLE_HS_CONN_HANDLE_NONE;
+        subscribed = false; pending = false; phase = 0; value_length = 0;
         break;
-    case BLE_GAP_EVENT_SUBSCRIBE:
+    case BLE_GAP_EVENT_SUBSCRIBE: // 中心设备向外围设备写入CCCD描述符的值触发事件
         if (event->subscribe.conn_handle == connection &&
             event->subscribe.attr_handle == transmit_config_handle) {
             subscribed = event->subscribe.cur_indicate;
@@ -115,7 +113,7 @@ void transmit_config_gap_event(struct ble_gap_event *event)
             }
         }
         break;
-    case BLE_GAP_EVENT_NOTIFY_TX:
+    case BLE_GAP_EVENT_NOTIFY_TX: //外围设备（Peripheral）刚刚完成了一次通知（Notification）或指示（Indication）的发送尝试，或者一次指示事务已经完结
         if (event->notify_tx.conn_handle == connection &&
             event->notify_tx.attr_handle == transmit_config_handle && event->notify_tx.indication) {
             /* status=0 仅表示提交成功；EDONE 才是对端确认，错误时重发当前帧。 */

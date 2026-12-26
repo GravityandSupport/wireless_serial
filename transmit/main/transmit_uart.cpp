@@ -23,15 +23,9 @@
 #define DATA_UART UART_NUM_1
 static const char *TAG = "transmit_uart";
 static int uart_fd = -1;
-/* 配置任务按 TX→RX 顺序加锁；普通收发各持一把锁，长包发送不会阻塞另一方向读取。 */
-static _lock_t tx_lock;
-static _lock_t rx_lock;
+
 static uart_config_t active_config;
-constexpr size_t UART_CONFIG_QUEUE_COUNT = 4;
-// 参数任务与接收任务复用接收端框架；队列满时拒绝新配置，不覆盖旧请求。
-static ThreadSafeBoundedQueue<uart_config_t> config_queue(
-    UART_CONFIG_QUEUE_COUNT, ThreadSafeBoundedQueue<uart_config_t>::FullPolicy::Drop);
-static SafeThread config_thread;
+
 static SafeThread receive_thread;
 
 static esp_err_t uart_apply_settings(const uart_config_t *config)
@@ -44,13 +38,11 @@ static esp_err_t uart_apply_settings(const uart_config_t *config)
     return err;
 }
 
-static void uart_apply_requested_config(const uart_config_t *config)
+static esp_err_t uart_apply_requested_config(const uart_config_t *config)
 {
-    _lock_acquire(&tx_lock);
     // 等待旧参数下已提交的最后一字节离开 FIFO，最长 1 秒；超时保留旧配置并记录失败。
     esp_err_t err = uart_wait_tx_done(DATA_UART, pdMS_TO_TICKS(1000));
     if (err == ESP_OK) {
-        _lock_acquire(&rx_lock);
         err = uart_apply_settings(config);
         if (err == ESP_OK) {
             active_config = *config;
@@ -59,9 +51,7 @@ static void uart_apply_requested_config(const uart_config_t *config)
             const esp_err_t rollback = uart_apply_settings(&active_config);
             if (rollback != ESP_OK) ESP_LOGE(TAG, "UART configuration rollback failed: %s", esp_err_to_name(rollback));
         }
-        _lock_release(&rx_lock);
     }
-    _lock_release(&tx_lock);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "UART config applied; baud=%d data_bits=%u stop_idf=%u parity_idf=%u",
                  config->baud_rate, (unsigned)config->data_bits + 5,
@@ -69,16 +59,7 @@ static void uart_apply_requested_config(const uart_config_t *config)
     } else {
         ESP_LOGW(TAG, "UART configuration apply failed: %s", esp_err_to_name(err));
     }
-}
-
-static void uart_config_task(void)
-{
-    uart_config_t config;
-    while (config_thread.isRunning()) {
-        if (config_queue.timed_pop(config, 20)) {
-            uart_apply_requested_config(&config);
-        }
-    }
+    return err;
 }
 
 esp_err_t transmit_uart_request_config(uint32_t baud_rate, uint8_t data_bits,
@@ -93,6 +74,7 @@ esp_err_t transmit_uart_request_config(uint32_t baud_rate, uint8_t data_bits,
         return ESP_ERR_NOT_SUPPORTED;
     }
     if (uart_fd < 0) return ESP_ERR_INVALID_STATE;
+
     uint32_t source_hz = 0;
     esp_err_t err = uart_get_sclk_freq(UART_SCLK_DEFAULT, &source_hz);
     if (err != ESP_OK) return err;
@@ -119,8 +101,8 @@ esp_err_t transmit_uart_request_config(uint32_t baud_rate, uint8_t data_bits,
     case BLE_CONFIG_PARITY_EVEN: config.parity = UART_PARITY_EVEN; break;
     default: config.parity = UART_PARITY_DISABLE; break;
     }
-    // BLE 主机回调只复制请求，不获取串口锁，不等待正在发送的数据或配置任务。
-    return config_queue.push(config) ? ESP_OK : ESP_ERR_TIMEOUT;
+    
+    return uart_apply_requested_config(&config);
 }
 
 static void uart_receive_task(void)
@@ -143,9 +125,7 @@ static void uart_receive_task(void)
         }
         if (FD_ISSET(uart_fd, &reads)) {
             // 仅保护本次非阻塞读取；不在 select 或 UDP 入队期间持锁。
-            _lock_acquire(&rx_lock);
             ssize_t length = read(uart_fd, data, sizeof(data));
-            _lock_release(&rx_lock);
             if (length > 0 && !data_relay_uart_push(data, (size_t)length)) {
                 ESP_LOGW(TAG, "UART-to-UDP queue full; dropping new data");
             } else if (length < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -169,22 +149,25 @@ esp_err_t transmit_uart_init(void)
     };
     esp_err_t err = uart_param_config(DATA_UART, &config);
     if (err != ESP_OK) return err;
-    // 透传必须显式关闭硬件内部回环：TX 不得直接进入 RX，接收应来自配置的外部 RX 引脚。
-    // 官方 select 示例会开启此模式，不能依赖外设旧状态或复位路径替我们清除。
-    err = uart_set_loop_back(DATA_UART, false);
+
+    err = uart_set_loop_back(DATA_UART, false);    // 关闭硬件内部回环
     if (err != ESP_OK) return err;
     err = uart_set_pin(DATA_UART, CONFIG_TRANSMIT_UART_TX_GPIO, CONFIG_TRANSMIT_UART_RX_GPIO,
                        UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) return err;
+
     /* TX 缓冲为 0：直接等待硬件 FIFO；应用队列独立保存待发 UDP。 */
     err = uart_driver_install(DATA_UART, 2048, 0, 0, NULL, 0);
     if (err != ESP_OK) return err;
+
     uart_fd = open("/dev/uart/1", O_RDWR | O_NONBLOCK);
     if (uart_fd < 0 || uart_fd >= FD_SETSIZE) { err = ESP_FAIL; goto fail; }
+    
     esp_vfs_dev_uart_use_driver(DATA_UART);
     /* VFS 默认会转换换行，二进制透传必须对 UART1 单独关闭转换。 */
     esp_vfs_dev_uart_port_set_rx_line_endings(DATA_UART, ESP_LINE_ENDINGS_LF);
     esp_vfs_dev_uart_port_set_tx_line_endings(DATA_UART, ESP_LINE_ENDINGS_LF);
+    
     active_config = config;
     config_thread.set_callback(uart_config_task);
     receive_thread.set_callback(uart_receive_task);
@@ -200,19 +183,18 @@ fail:
     return err;
 }
 
-esp_err_t transmit_uart_send(const uint8_t *data, size_t length, size_t *written)
+esp_err_t transmit_uart_send(const uint8_t *data, size_t length)
 {
-    if (written) *written = 0;
     if ((data == NULL && length != 0) || length > INT_MAX) return ESP_ERR_INVALID_ARG;
     if (uart_fd < 0) return ESP_ERR_INVALID_STATE;
-    _lock_acquire(&tx_lock);
-    size_t offset = 0;
+
+    size_t offset = 0, written = 0;
+    int count = 3;
     while (offset < length) {
-        int count = uart_write_bytes(DATA_UART, data + offset, length - offset);
+        written = uart_write_bytes(DATA_UART, data + offset, length - offset);
         if (count <= 0) break;
-        offset += (size_t)count;
+        offset += (size_t)written;
     }
-    _lock_release(&tx_lock);
-    if (written) *written = offset;
+
     return offset == length ? ESP_OK : ESP_FAIL;
 }
