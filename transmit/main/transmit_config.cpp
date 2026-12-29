@@ -8,6 +8,7 @@
 #include "../../common/ble_config.h"
 #include "../../receive/main/KeyWaitQueue.h"
 
+static const char *TAG = "transmit_config";
 static KeyWaitQueue<uint16_t, uint8_t> send_result_queue;
 // 发送函数串行执行，与 NOTIFY_TX 回调共用同一个结果键。
 static constexpr uint16_t SEND_RESULT_KEY = 1;
@@ -25,26 +26,41 @@ static bool ble_config_frame_valid(const uint8_t *frame, size_t length)
 bool transmit_ble_send_data(uint16_t value_handle, const void *data, uint16_t length)
 {
     static std::mutex send_mutex;
-    if (value_handle == 0 || (data == nullptr && length != 0) || length > BLE_CONFIG_FRAME_MAX) return false;
+    if (value_handle == 0 || (data == nullptr && length != 0) || length > BLE_CONFIG_FRAME_MAX) {
+        ESP_LOGW(TAG, "[状态] indication 参数无效，attr=%u length=%u", value_handle, length);
+        return false;
+    }
     std::lock_guard<std::mutex> send_lock(send_mutex);
 
     system_state_lock();
     const uint16_t connection = system_state_get()->ble_conn_handle;
     system_state_unlock();
 
-    if (connection == BLE_HS_CONN_HANDLE_NONE) return false;
+    if (connection == BLE_HS_CONN_HANDLE_NONE) {
+        ESP_LOGW(TAG, "[状态] indication 未提交：BLE 未连接");
+        return false;
+    }
 
     // 固定键提交前清理旧结果；超时不取消底层发送，迟到回调无法区分发送批次。
     send_result_queue.clear();
     struct os_mbuf *om = ble_hs_mbuf_from_flat(data, length);
     const int rc = om != nullptr ? ble_gatts_indicate_custom(connection, value_handle, om) : -1;
     if (rc != 0) {
+        ESP_LOGW(TAG, "[状态] indication 提交失败，conn=%u attr=%u rc=%d", connection, value_handle, rc);
         return false;
     }
+    ESP_LOGI(TAG, "[状态] indication 已提交，conn=%u attr=%u length=%u，等待确认 %lu ms",
+             connection, value_handle, length, (unsigned long)SEND_WAIT_MS);
 
     uint8_t result = 0;
     // 回调允许先于 pop 到达；独占取走确认结果，未收到确认则等待超时。
-    return send_result_queue.pop(SEND_RESULT_KEY, result, true, std::chrono::milliseconds(SEND_WAIT_MS)) && result == 1;
+    const bool received = send_result_queue.pop(SEND_RESULT_KEY, result, true, std::chrono::milliseconds(SEND_WAIT_MS));
+    if (!received) {
+        ESP_LOGW(TAG, "[状态] indication 等待确认超时，conn=%u attr=%u，底层发送结果尚未确定", connection, value_handle);
+    } else {
+        ESP_LOGI(TAG, "[状态] indication 等待结束，conn=%u attr=%u result=%u", connection, value_handle, result);
+    }
+    return received && result == 1;
 }
 
 bool transmit_config_write(uint8_t function, const uint8_t *data, uint8_t length)
@@ -86,8 +102,13 @@ void transmit_config_gap_event(struct ble_gap_event *event)
         system_state_lock();
         const uint16_t attr_handle = system_state_get()->ble_config_handle;
         system_state_unlock();
-        if (event->notify_tx.attr_handle == attr_handle && event->notify_tx.indication && event->notify_tx.status == BLE_HS_EDONE) {
-            send_result_queue.push(SEND_RESULT_KEY, uint8_t{1}, std::chrono::milliseconds(SEND_WAIT_MS));
+        if (event->notify_tx.attr_handle == attr_handle && event->notify_tx.indication) {
+            // status=0 仅表示发送阶段；只有 EDONE 才是当前实现接受的对端确认。
+            ESP_LOGI(TAG, "[状态] 配置 indication 回调，conn=%u attr=%u status=%d（0=发送阶段，EDONE=%d=确认完成）",
+                     event->notify_tx.conn_handle, attr_handle, event->notify_tx.status, BLE_HS_EDONE);
+            if (event->notify_tx.status == BLE_HS_EDONE) {
+                send_result_queue.push(SEND_RESULT_KEY, uint8_t{1}, std::chrono::milliseconds(SEND_WAIT_MS));
+            }
         }
         break;
     }
@@ -109,11 +130,17 @@ int transmit_config_access(uint16_t conn, uint16_t attr,
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         uint8_t frame[BLE_CONFIG_FRAME_MAX];
         uint16_t length = OS_MBUF_PKTLEN(ctxt->om);
-        if (length > sizeof(frame) || length < BLE_CONFIG_HEADER_SIZE)
+        if (length > sizeof(frame) || length < BLE_CONFIG_HEADER_SIZE) {
+            ESP_LOGW(TAG, "[状态] BLE 配置帧长度无效，length=%u", length);
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        }
         if (ble_hs_mbuf_to_flat(ctxt->om, frame, sizeof(frame), NULL) != 0)
             return BLE_ATT_ERR_UNLIKELY;
-        if (!ble_config_frame_valid(frame, length)) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        if (!ble_config_frame_valid(frame, length)) {
+            ESP_LOGW(TAG, "[状态] BLE 配置帧头或声明长度无效，length=%u", length);
+            return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+        }
+        ESP_LOGI(TAG, "[状态] 收到 BLE 通用配置，conn=%u function=0x%02X data_length=%u", conn, frame[3], frame[4]);
 
         switch (frame[3]) {
         case BLE_CONFIG_FUNC_UART: {
@@ -133,6 +160,8 @@ int transmit_config_access(uint16_t conn, uint16_t attr,
             state->stop_bits = data[5];
             state->parity = data[6];
             system_state_unlock();
+            ESP_LOGI(TAG, "[状态] 收到 UART 参数，baud=%lu data=%u stop_cdc=%u parity_cdc=%u，准备投递应用事件",
+                     (unsigned long)baud_rate, data[4], data[5], data[6]);
             if (!data_relay_event_push(TRANSMIT_EVENT_UART_CONFIG_RECEIVED)) {
                 return BLE_ATT_ERR_INSUFFICIENT_RES;
             }

@@ -115,7 +115,9 @@ static void udp_receive_task(int sock, struct sockaddr_in destination)
 
 extern "C" bool data_relay_event_push(uint8_t event)
 {
-    return event_queue.push(event);
+    const bool queued = event_queue.push(event);
+    if (!queued) ESP_LOGW(TAG, "[状态] 业务事件投递失败，event=%u，队列已满或关闭", event);
+    return queued;
 }
 
 static void handle_start_sta(void)
@@ -126,6 +128,7 @@ static void handle_start_sta(void)
     memcpy(ssid, system_state_get()->ssid, sizeof(ssid));
     memcpy(pass, system_state_get()->pass, sizeof(pass));
     system_state_unlock();
+    ESP_LOGI(TAG, "[状态] 开始处理 STA 连接事件");
     const esp_err_t err = transmit_wifi_start(ssid, pass);
     memset(pass, 0, sizeof(pass));
     if (err != ESP_OK) ESP_LOGW(TAG, "STA connection request failed: %s", esp_err_to_name(err));
@@ -143,6 +146,8 @@ static void handle_uart_config_received(void)
     // 参数读取为同一快照；解锁后再等待 TX 排空和应用，避免阻塞后续 BLE 参数更新。
     const esp_err_t err = transmit_uart_request_config(baud_rate, data_bits, stop_bits, parity);
     if (err != ESP_OK) ESP_LOGW(TAG, "UART configuration request failed: %s", esp_err_to_name(err));
+    else ESP_LOGI(TAG, "[状态] UART 配置请求处理成功，baud=%lu data=%u stop_cdc=%u parity_cdc=%u",
+                  (unsigned long)baud_rate, data_bits, stop_bits, parity);
 }
 
 static void handle_send_endpoint(void)
@@ -156,7 +161,11 @@ static void handle_send_endpoint(void)
     system_state_unlock();
 
     struct in_addr ip = {};
-    if (inet_pton(AF_INET, local_ip, &ip) != 1 || ip.s_addr == htonl(INADDR_ANY)) return;
+    if (inet_pton(AF_INET, local_ip, &ip) != 1 || ip.s_addr == htonl(INADDR_ANY)) {
+        ESP_LOGW(TAG, "[状态] 端点上报暂停：本地 IP 尚未有效，IP=%s port=%u，等待后续事件", local_ip, port);
+        return;
+    }
+    ESP_LOGI(TAG, "[状态] 开始上报本地端点 %s:%u，先发送 IPv4", local_ip, port);
     uint8_t data[4];
     memcpy(data, &ip.s_addr, sizeof(data));
     // 普通事件线程直接发送并等待；IP 确认成功后才发送端口，不在 NimBLE 回调阻塞。
@@ -165,6 +174,7 @@ static void handle_send_endpoint(void)
         return;
     }
     data[0] = 0;
+    ESP_LOGI(TAG, "[状态] 本地 IPv4 已获确认，开始上报端口 %u", port);
     data[1] = 0;
     data[2] = static_cast<uint8_t>(port >> 8);
     data[3] = static_cast<uint8_t>(port);
@@ -172,6 +182,7 @@ static void handle_send_endpoint(void)
         ESP_LOGW(TAG, "Port indication failed");
         return;
     }
+    ESP_LOGI(TAG, "[状态] 本地 IP 和端口均已获确认，准备投递 UDP 启动事件");
     if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
         ESP_LOGW(TAG, "UDP start event queue full");
     }
@@ -181,8 +192,10 @@ static void handle_start_udp(void)
 {
     static int sock = -1;
 
+    ESP_LOGI(TAG, "[状态] 开始处理 UDP 启动事件，等待旧 I/O 线程退出，旧 fd=%d", sock);
     uart_receive_thread.stop(true);
     udp_receive_thread.stop(true);
+    ESP_LOGI(TAG, "[状态] 旧 UDP I/O 线程已退出");
 
     if (sock >= 0) {
         close(sock);
@@ -201,7 +214,11 @@ static void handle_start_udp(void)
     // 两端参数可能分批到达；未收齐时保留队列，等待下一次启动事件。
     if (local_port == 0 || remote_port == 0 ||
         inet_pton(AF_INET, remote_ip, &destination.sin_addr) != 1 ||
-        destination.sin_addr.s_addr == htonl(INADDR_ANY)) return;
+        destination.sin_addr.s_addr == htonl(INADDR_ANY)) {
+        ESP_LOGW(TAG, "[状态] UDP 启动暂停：端点参数未齐，本地端口=%u 对端=%s:%u", local_port, remote_ip, remote_port);
+        return;
+    }
+    ESP_LOGI(TAG, "[状态] 正在创建并绑定 UDP，本地端口=%u 对端=%s:%u", local_port, remote_ip, remote_port);
 
     sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0) {
@@ -216,16 +233,19 @@ static void handle_start_udp(void)
     if (sock >= FD_SETSIZE || flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0 ||
         bind(sock, reinterpret_cast<const struct sockaddr *>(&local), sizeof(local)) < 0) {
         // 端口已通过 BLE 告知对端，绑定失败不能静默换端口。
-        ESP_LOGW(TAG, "UDP bind/configuration failed: %d", errno);
+        ESP_LOGW(TAG, "[状态] UDP 绑定或配置失败，port=%u fd=%d errno=%d", local_port, sock, errno);
         close(sock);
         sock = -1;
         return;
     }
 
     uart_receive_thread.set_callback(uart_receive_task, sock, destination);
+    ESP_LOGI(TAG, "[状态] UDP 绑定成功，fd=%d port=%u，准备启动 I/O 线程", sock, local_port);
     udp_receive_thread.set_callback(udp_receive_task, sock, destination);
     uart_receive_thread.start("uart_receive", true, 5120);
     udp_receive_thread.start("udp_receive", true, 5120);
+    ESP_LOGI(TAG, "[状态] UDP I/O 线程启动结果，UART->UDP=%u UDP接收=%u UDP->UART=%u，对端=%s:%u",
+             uart_receive_thread.isRunning(), udp_receive_thread.isRunning(), uart_send_thread.isRunning(), remote_ip, remote_port);
 }
 
 static void event_task(void)
@@ -236,18 +256,23 @@ static void event_task(void)
         // 固定事件在此分发；业务操作读取全局状态快照，不依赖生产者的缓冲区。
         switch (event) {
         case TRANSMIT_EVENT_SEND_ENDPOINT:
+            ESP_LOGI(TAG, "[状态] 事件出队：SEND_ENDPOINT");
             handle_send_endpoint();
             break;
         case TRANSMIT_EVENT_UART_CONFIG_RECEIVED:
+            ESP_LOGI(TAG, "[状态] 事件出队：UART_CONFIG_RECEIVED");
             handle_uart_config_received();
             break;
         case TRANSMIT_EVENT_START_UDP:
+            ESP_LOGI(TAG, "[状态] 事件出队：START_UDP");
             handle_start_udp();
             break;
         case TRANSMIT_EVENT_WIFI_STA:
+            ESP_LOGI(TAG, "[状态] 事件出队：WIFI_STA");
             handle_start_sta();
             break;
         default:
+            ESP_LOGW(TAG, "[状态] 未识别的业务事件，event=%u", event);
             break;
         }
     }
