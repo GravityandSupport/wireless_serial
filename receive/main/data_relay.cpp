@@ -33,7 +33,7 @@ extern "C" {
 }
 
 // 这个尽量大一点，因为cdc一次只有64个字节，大数据到来时队列上限低容易丢数据
-constexpr size_t CDC_DATA_QUEUE_CAPACITY = 40; 
+constexpr size_t CDC_DATA_QUEUE_CAPACITY = 100; 
 ThreadSafeBoundedQueue<std::vector<uint8_t>> cdc_data_queue(
     CDC_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);

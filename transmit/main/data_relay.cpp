@@ -22,7 +22,7 @@ static const char *TAG = "data_relay";
 using DataQueue = ThreadSafeBoundedQueue<std::vector<uint8_t>>;
 // 静态队列按值持有数据；满时丢新包，网络重建不关闭或清空队列。
 static DataQueue uart_data_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPolicy::Drop);
-static DataQueue udp_data_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPolicy::Drop);
+static DataQueue udp_data_queue(100, DataQueue::FullPolicy::Drop);
 
 // 事件队列只保存单字节事件编号，与转发数据包队列区分；满时丢新事件，不覆盖待处理事件。
 static ThreadSafeBoundedQueue<uint8_t> event_queue(10, ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
