@@ -60,8 +60,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "[状态] Wi-Fi 网络就绪，IP=" IPSTR "，等待端点上报事件", IP2STR(&event->ip_info.ip));
-        if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
-            ESP_LOGW(TAG, "UDP start event queue full");
+        // 接收端在 AP_STACONNECTED 时就写端口，此时本端 DHCP 可能未完成；
+        // 取得 IP 后再投递端点上报事件，补发 IP/端口并在确认后触发 UDP 重建。
+        if (!data_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) {
+            ESP_LOGW(TAG, "Endpoint send event queue full");
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         ESP_LOGW(TAG, "[状态] Wi-Fi 已丢失 IP，网络就绪状态已清除");

@@ -403,7 +403,9 @@ extern "C" bool data_relay_cdc_push(uint8_t *data, size_t length)
         return false;
     }
 
-    return cdc_data_queue.push(std::vector<uint8_t>(data, data + length));
+    const bool ok = cdc_data_queue.push(std::vector<uint8_t>(data, data + length));
+    ESP_LOGI("data_relay", "[LINK] CDC->UDP push %s len=%u", ok ? "OK" : "DROP", (unsigned)length);
+    return ok;
 }
 
 static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_port)
@@ -423,8 +425,13 @@ static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_por
                                         reinterpret_cast<const struct sockaddr *>(&destination),
                                         sizeof(destination));
             if (sent == static_cast<ssize_t>(data.size())) {
-                
+                char dest_ip[16] = "0.0.0.0";
+                inet_ntop(AF_INET, &destination.sin_addr, dest_ip, sizeof(dest_ip));
+                ESP_LOGI("data_relay", "[LINK] CDC->UDP sendto OK len=%u -> %s:%u",
+                         (unsigned)data.size(), dest_ip, (unsigned)ntohs(destination.sin_port));
             } else {
+                ESP_LOGW("data_relay", "[LINK] CDC->UDP sendto FAIL len=%u errno=%d",
+                         (unsigned)data.size(), errno);
                 // 保持当前逻辑：失败延时后取下一条，不额外加入当前数据重试流程。
                 SafeThread::msDelay(20);
             }
@@ -466,6 +473,7 @@ static void udp_receive_task(int sockfd)
             continue;
         }
 
+        ESP_LOGI("data_relay", "[LINK] UDP->CDC recv len=%d", (int)received);
         // 队列复制整包数据；满时丢新包，不覆盖旧数据，也不等待消费者腾出空间。
         data_relay_udp_push(udp_receive_buffer, static_cast<size_t>(received));
     }
@@ -515,7 +523,9 @@ extern "C" bool data_relay_udp_push(const uint8_t *data, size_t length)
         return false;
     }
 
-    return udp_data_queue.push(std::vector<uint8_t>(data, data + length));
+    const bool ok = udp_data_queue.push(std::vector<uint8_t>(data, data + length));
+    ESP_LOGI("data_relay", "[LINK] UDP->CDC push %s len=%u", ok ? "OK" : "DROP", (unsigned)length);
+    return ok;
 }
 
 static void cdc_send_task(void)
@@ -530,6 +540,8 @@ static void cdc_send_task(void)
         size_t queued = 0;
         // 每次只发送尚未入队的后缀；全部入队后以零长度继续 flush。
         const bool sent = data_relay_usb_cdc_send(data.data(), data.size(), 3, &queued);
+        ESP_LOGI("data_relay", "[LINK] UDP->CDC write %s queued=%u/%u",
+                 (sent && queued == data.size()) ? "OK" : "FAIL", (unsigned)queued, (unsigned)data.size());
         if (sent && queued == data.size()) {
             
         }else{ // 发送失败
