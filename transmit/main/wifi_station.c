@@ -9,6 +9,7 @@
  * 只有取得 IP 后才发布连接就绪，状态读写持锁，持锁时不调用 Wi-Fi API。
  */
 #include "wifi_station.h"
+#include "data_relay.h"
 #include "system_state.h"
 #include <string.h>
 #include <stdio.h>
@@ -59,6 +60,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "[状态] Wi-Fi 网络就绪，IP=" IPSTR "，等待端点上报事件", IP2STR(&event->ip_info.ip));
+        if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
+            ESP_LOGW(TAG, "UDP start event queue full");
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         ESP_LOGW(TAG, "[状态] Wi-Fi 已丢失 IP，网络就绪状态已清除");
     }
