@@ -9,8 +9,8 @@
  * 只有取得 IP 后才发布连接就绪，状态读写持锁，持锁时不调用 Wi-Fi API。
  */
 #include "wifi_station.h"
-#include "data_relay.h"
 #include "system_state.h"
+#include "data_relay.h"
 #include <string.h>
 #include <stdio.h>
 #include "esp_event.h"
@@ -49,25 +49,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         clear_connection();
     }
     system_state_unlock();
-    // 日志放在状态锁外；只在异步状态节点打印，不在数据转发循环刷屏。
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
-        ESP_LOGW(TAG, "[状态] Wi-Fi STA 已停止，网络就绪状态已清除");
-    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
-        ESP_LOGI(TAG, "[状态] Wi-Fi 已关联 AP，等待 DHCP 获取 IP");
-    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        const wifi_event_sta_disconnected_t *event = (const wifi_event_sta_disconnected_t *)data;
-        ESP_LOGW(TAG, "[状态] Wi-Fi 已断开，reason=%u，网络就绪状态已清除", event != NULL ? event->reason : 0);
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)data;
-        ESP_LOGI(TAG, "[状态] Wi-Fi 网络就绪，IP=" IPSTR "，等待端点上报事件", IP2STR(&event->ip_info.ip));
-        // 接收端在 AP_STACONNECTED 时就写端口，此时本端 DHCP 可能未完成；
-        // 取得 IP 后再投递端点上报事件，补发 IP/端口并在确认后触发 UDP 重建。
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP){
         if (!data_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) {
             ESP_LOGW(TAG, "Endpoint send event queue full");
         }
-    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
-        ESP_LOGW(TAG, "[状态] Wi-Fi 已丢失 IP，网络就绪状态已清除");
     }
+
 }
 
 esp_err_t transmit_wifi_init(void)
@@ -87,7 +74,6 @@ esp_err_t transmit_wifi_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
     s_initialized = true;
-    ESP_LOGI(TAG, "[状态] Wi-Fi STA 驱动已启动，等待 BLE 下发凭据");
     return ESP_OK;
 }
 
@@ -127,6 +113,5 @@ esp_err_t transmit_wifi_start(const char *ssid, const char *password)
         err = esp_wifi_connect();
     }
     if (err != ESP_OK) ESP_LOGW(TAG, "STA connection request failed: %s", esp_err_to_name(err));
-    else ESP_LOGI(TAG, "[状态] Wi-Fi 连接请求已提交，等待关联及获取 IP");
     return err;
 }

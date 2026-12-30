@@ -241,7 +241,6 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             memset(system_state_get()->ssid, 0, sizeof(system_state_get()->ssid));
             memcpy(system_state_get()->ssid, ssid, strlen(ssid) + 1);
             system_state_unlock();
-            ESP_LOGI(TAG, "[状态] BLE 已保存 Wi-Fi SSID，长度=%u，等待密码配置", (unsigned)strlen(ssid));
             return 0;
         }
         if (ble_uuid_cmp(uuid, &gatt_svr_wifi_password_uuid.u) == 0) {
@@ -252,8 +251,6 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             memset(system_state_get()->pass, 0, sizeof(system_state_get()->pass));
             memcpy(system_state_get()->pass, pass, strlen(pass) + 1);
             system_state_unlock();
-            // 凭据只记录处理阶段，不输出密码内容。
-            ESP_LOGI(TAG, "[状态] BLE 已保存 Wi-Fi 密码，准备投递 STA 连接事件");
             return data_relay_event_push(TRANSMIT_EVENT_WIFI_STA) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         if (ble_uuid_cmp(uuid, &gatt_svr_ipv4_uuid.u) == 0) {
@@ -267,7 +264,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             system_state_lock();
             strcpy(system_state_get()->remote_ip, text);
             system_state_unlock();
-            ESP_LOGI(TAG, "[状态] BLE 已保存对端 IPv4：%s", text);
+            ESP_LOGI(TAG, "IPv4 address set to: %s", text);
             return 0;
         }
         if (ble_uuid_cmp(uuid, &gatt_svr_port_uuid.u) == 0) {
@@ -282,7 +279,6 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             system_state_lock();
             system_state_get()->remote_port = (uint16_t)strtoul(text, NULL, 10);
             system_state_unlock();
-            ESP_LOGI(TAG, "[状态] BLE 已保存对端端口：%s，准备投递本地端点上报事件", text);
             if (!data_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) return BLE_ATT_ERR_INSUFFICIENT_RES;
 
             ESP_LOGI(TAG, "Port set to: %s", text);

@@ -214,7 +214,6 @@ gap_event(struct ble_gap_event *event, void *arg)
                     event->connect.status == 0 ? "established" : "failed",
                     event->connect.status);
         if (event->connect.status == 0) {
-            ESP_LOGI(TAG, "[状态] BLE 已连接，handle=%u，等待对端订阅和下发配置", event->connect.conn_handle);
             rc = ble_gap_conn_find(event->connect.conn_handle, &desc);
             assert(rc == 0);
             print_conn_desc(&desc);
@@ -222,7 +221,6 @@ gap_event(struct ble_gap_event *event, void *arg)
         MODLOG_DFLT(INFO, "\n");
 
         if (event->connect.status != 0) {
-            ESP_LOGW(TAG, "[状态] BLE 连接失败，status=%d，恢复广播", event->connect.status);
             /* 连接失败后恢复广播，让手机可以再次尝试。 */
 #if CONFIG_EXAMPLE_EXTENDED_ADV
             start_extended_advertising();
@@ -238,7 +236,6 @@ gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_DISCONNECT:
         /* 沿用发送端现有策略：断开后重启，两端会话恢复策略不在本次结构重构中改变。 */
-        ESP_LOGW(TAG, "[状态] BLE 已断开，reason=%d，即将重启发送端", event->disconnect.reason);
         esp_restart();
         return 0;
 
@@ -282,9 +279,6 @@ gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
-        ESP_LOGI(TAG, "[状态] BLE 订阅更新，handle=%u attr=%u notify=%u indicate=%u",
-                 event->subscribe.conn_handle, event->subscribe.attr_handle,
-                 event->subscribe.cur_notify, event->subscribe.cur_indicate);
         /* cur_notify/cur_indicate 表示本次变更后的订阅状态。
          * 此处只记录状态；本例没有定时器，订阅本身不会启动周期发送。
          */

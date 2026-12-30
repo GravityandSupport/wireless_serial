@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <stdio.h>
 #include <sys/lock.h>
 #include <sys/select.h>
 #include <unistd.h>
@@ -126,18 +125,10 @@ static void uart_receive_task(void)
         if (FD_ISSET(uart_fd, &reads)) {
             // 仅保护本次非阻塞读取；不在 select 或 UDP 入队期间持锁。
             ssize_t length = read(uart_fd, data, sizeof(data));
-            if (length > 0) {
-                char head[32] = {0};
-                const size_t preview = (size_t)length < 8 ? (size_t)length : 8;
-                for (size_t i = 0; i < preview; ++i) {
-                    snprintf(head + i * 3, sizeof(head) - i * 3, "%02X ", data[i]);
-                }
-                ESP_LOGI(TAG, "[LINK] UART RX read len=%d head=%s", (int)length, head);
-                if (!data_relay_uart_push(data, (size_t)length)) {
-                    ESP_LOGW(TAG, "[LINK] UART RX queue full; dropping new data");
-                }
+            if (length > 0 && !data_relay_uart_push(data, (size_t)length)) {
+                ESP_LOGW(TAG, "UART-to-UDP queue full; dropping new data");
             } else if (length < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                ESP_LOGW(TAG, "[LINK] UART RX read failed: %d", errno);
+                ESP_LOGW(TAG, "UART read failed: %d", errno);
             }
         }
     }
@@ -203,7 +194,5 @@ esp_err_t transmit_uart_send(const uint8_t *data, size_t length, size_t *written
         offset += (size_t)count;
     }
     if (written != NULL) *written = offset;
-    ESP_LOGI(TAG, "[LINK] UART TX write %s bytes=%u/%u",
-             offset == length ? "OK" : "PARTIAL", (unsigned)offset, (unsigned)length);
     return offset == length ? ESP_OK : ESP_FAIL;
 }
