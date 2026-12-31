@@ -10,6 +10,11 @@
 extern "C" {
 #endif
 
+/* 中继链路模式宏：取值保存于 system_state_t.relay_mode，与接收端同名同义。
+ * RELAY_MODE_TCP 为 0，零初始化/未配置时自然回落 TCP 模式。 */
+#define RELAY_MODE_TCP 0U
+#define RELAY_MODE_UDP 1U
+
 /* 发送端运行参数统一保存在模块内；跨任务访问必须持系统状态锁。 */
 typedef struct {
     uint16_t ble_conn_handle; /* 无连接为 BLE_HS_CONN_HANDLE_NONE，0 是合法句柄。 */
@@ -36,6 +41,10 @@ typedef struct {
     uint16_t local_port; /* 预选并上报的监听端口，主机序；尚未选择时为 0，绑定由 UDP 事件执行。 */
     char remote_ip[16]; /* BLE 配置的目标点分 IPv4。 */
     uint16_t remote_port; /* 目标端口，主机序；0 表示未配置。 */
+
+    /* 中继链路模式：RELAY_MODE_TCP 或 RELAY_MODE_UDP；决定端口上报后触发 TCP/UDP 启动事件
+     * 及 UART 数据投递的目标队列。仅保存在 RAM，开机默认 RELAY_MODE_TCP；读写持系统状态锁。 */
+    uint8_t relay_mode;
 } system_state_t;
 
 /* app_main 在启动 Wi-Fi、UART、BLE 和中继线程之前串行调用；重复调用无操作。 */

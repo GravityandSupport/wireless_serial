@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <mutex>
 #include <fcntl.h>
 #include <unistd.h>
 #include "lwip/inet.h"
@@ -23,6 +24,9 @@ using DataQueue = ThreadSafeBoundedQueue<std::vector<uint8_t>>;
 // 静态队列按值持有数据；满时丢新包，网络重建不关闭或清空队列。
 static DataQueue uart_data_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPolicy::Drop);
 static DataQueue udp_data_queue(100, DataQueue::FullPolicy::Drop);
+// TCP 链路独立队列，与 UDP 二选一投递；容量与 UDP 侧对齐。
+static DataQueue uart_tcp_queue(TRANSMIT_FORWARD_QUEUE_COUNT, DataQueue::FullPolicy::Drop);
+static DataQueue tcp_data_queue(100, DataQueue::FullPolicy::Drop);
 
 // 事件队列只保存单字节事件编号，与转发数据包队列区分；满时丢新事件，不覆盖待处理事件。
 static ThreadSafeBoundedQueue<uint8_t> event_queue(10, ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
@@ -31,6 +35,14 @@ static SafeThread event_thread;
 static SafeThread uart_receive_thread;
 static SafeThread udp_receive_thread;
 static SafeThread uart_send_thread;
+static SafeThread tcp_receive_thread;   // TCP 客户端连接与接收
+static SafeThread uart_tcp_send_thread; // UART→TCP 发送
+static SafeThread tcp_uart_send_thread; // TCP→UART 发送
+
+// TCP 客户端仅维护一条到接收端服务端的连接；由 tcp_client_task 建立/关闭，
+// 发送线程持同一把锁读取并发送，避免 socket 关闭后被复用导致向新连接误写旧数据。
+static std::mutex tcp_client_mutex;
+static int tcp_client_fd = -1;
 
 // =======================================================================================================
 
@@ -39,7 +51,26 @@ extern "C" bool data_relay_uart_push(const uint8_t *data, size_t length)
     if (data == nullptr || length == 0 || length > TRANSMIT_UART_UDP_SIZE) {
         return false;
     }
-    return uart_data_queue.push(std::vector<uint8_t>(data, data + length));
+
+    // 按当前中继模式只投递对应链路的发送队列；未启动链路的队列不再积压。
+    // 系统状态锁只保护模式快照，短暂持锁不影响 UART 回调时序。
+    system_state_lock();
+    const uint8_t relay_mode = system_state_get()->relay_mode;
+    system_state_unlock();
+    const std::vector<uint8_t> packet(data, data + length);
+    if (relay_mode == RELAY_MODE_UDP) {
+        return uart_data_queue.push(packet);
+    }
+    // 默认 RELAY_MODE_TCP。
+    return uart_tcp_queue.push(packet);
+}
+
+extern "C" bool data_relay_tcp_push(const uint8_t *data, size_t length)
+{
+    if (data == nullptr || length == 0) {
+        return false;
+    }
+    return tcp_data_queue.push(std::vector<uint8_t>(data, data + length));
 }
 
 
@@ -113,6 +144,163 @@ static void udp_receive_task(int sock, struct sockaddr_in destination)
 
 // =======================================================================================================
 
+// UART→TCP 发送线程：参考接收端 cdc_tcp_send_task，非阻塞发送，短写时只续传后缀，
+// 有限次重试后仍发不完则丢弃剩余；未连接服务端时直接丢弃当前数据。
+static void uart_tcp_send_task(void)
+{
+    std::vector<uint8_t> data;
+    constexpr uint32_t MAX_SEND_ATTEMPTS = 3;
+    while (uart_tcp_send_thread.isRunning()) {
+        data.clear();
+        if (!uart_tcp_queue.timed_pop(data, 20)) {
+            continue;
+        }
+
+        size_t sent_total = 0;
+        for (uint32_t attempt = 0; attempt < MAX_SEND_ATTEMPTS && sent_total < data.size(); ++attempt) {
+            bool retryable = false;
+            {
+                std::lock_guard<std::mutex> lk(tcp_client_mutex);
+                if (tcp_client_fd < 0) {
+                    break;
+                }
+                const ssize_t sent = send(tcp_client_fd, data.data() + sent_total,
+                                          data.size() - sent_total, MSG_DONTWAIT);
+                if (sent > 0) {
+                    sent_total += static_cast<size_t>(sent);
+                    retryable = sent_total < data.size();
+                } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    retryable = true;
+                }
+            }
+            if (retryable && attempt + 1 < MAX_SEND_ATTEMPTS) {
+                SafeThread::msDelay(10);
+            }
+        }
+    }
+}
+
+// =======================================================================================================
+
+// TCP→UART 发送线程：与 UDP 的 uart_send_task 共用发送流程，从 TCP 队列取数据写 UART。
+static void tcp_uart_send_task(void)
+{
+    std::vector<uint8_t> packet;
+    while (tcp_uart_send_thread.isRunning()) {
+        if (!tcp_data_queue.timed_pop(packet, 20)) {
+            continue;
+        }
+        transmit_uart_send(packet.data(), packet.size(), NULL);
+    }
+}
+
+// =======================================================================================================
+
+// 非阻塞建立 TCP 连接；成功返回已连接 socket（保持非阻塞），失败返回 -1 并回收句柄。
+static int tcp_connect(const struct sockaddr_in &destination)
+{
+    const int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock < 0) {
+        return -1;
+    }
+    const int flags = fcntl(sock, F_GETFL, 0);
+    if (sock >= FD_SETSIZE || flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(sock);
+        return -1;
+    }
+    if (connect(sock, reinterpret_cast<const struct sockaddr *>(&destination), sizeof(destination)) < 0 &&
+        errno != EINPROGRESS) {
+        close(sock);
+        return -1;
+    }
+
+    // 等待连接完成（含 EINPROGRESS 与直连成功两种路径），超时 1 秒后放弃本轮。
+    fd_set writes;
+    FD_ZERO(&writes);
+    FD_SET(sock, &writes);
+    struct timeval timeout = {1, 0};
+    if (select(sock + 1, nullptr, &writes, nullptr, &timeout) <= 0) {
+        close(sock);
+        return -1;
+    }
+    int so_error = 0;
+    socklen_t so_length = sizeof(so_error);
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &so_length) < 0 || so_error != 0) {
+        close(sock);
+        return -1;
+    }
+    return sock;
+}
+
+// TCP 客户端接收线程：连接远端服务端并按 select + 整包读取入队，参考接收端 tcp_receive_task。
+// 断开后自动重连；重连间隔 1 秒，服务端未就绪时持续退避等待。
+static void tcp_client_task(struct in_addr remote_ip, uint16_t remote_port)
+{
+    // 缓冲区在线程内一次分配，避免长期占用 1024 字节线程栈。
+    std::vector<uint8_t> data(TRANSMIT_UDP_UART_SIZE);
+    int sock = -1;
+    while (tcp_receive_thread.isRunning()) {
+        if (sock < 0) {
+            struct sockaddr_in destination = {};
+            destination.sin_family = AF_INET;
+            destination.sin_addr = remote_ip;
+            destination.sin_port = htons(remote_port);
+            sock = tcp_connect(destination);
+            if (sock < 0) {
+                // 服务端尚未就绪或网络不可达：退避后重试，保持线程可响应 stop。
+                SafeThread::msDelay(1000);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(tcp_client_mutex);
+                tcp_client_fd = sock;
+            }
+            ESP_LOGI(TAG, "TCP server connected; remote_port=%u", (unsigned)remote_port);
+        }
+
+        // select 会修改集合和超时值，每次等待前必须重新设置。
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(sock, &read_fds);
+        struct timeval timeout = {};
+        timeout.tv_usec = 200000;
+        const int ready = select(sock + 1, &read_fds, nullptr, nullptr, &timeout);
+        if (ready < 0) {
+            SafeThread::msDelay(20);
+            continue;
+        }
+        if (ready == 0) {
+            continue;
+        }
+
+        // TCP 为字节流，无整包边界；读到多少入队多少，与接收端 TCP 路径一致。
+        const ssize_t received = recv(sock, data.data(), data.size(), 0);
+        if (received > 0) {
+            data_relay_tcp_push(data.data(), static_cast<size_t>(received));
+        } else if (received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            // 对端关闭或连接出错：回收连接并回到重连等待状态。
+            std::lock_guard<std::mutex> lk(tcp_client_mutex);
+            if (tcp_client_fd == sock) {
+                close(tcp_client_fd);
+                tcp_client_fd = -1;
+            }
+            sock = -1;
+            ESP_LOGI(TAG, "TCP server disconnected");
+        }
+    }
+
+    // 线程退出时回收本线程建立的连接；data_relay_tcp_init 已先 stop 本线程再清理残留句柄。
+    if (sock >= 0) {
+        std::lock_guard<std::mutex> lk(tcp_client_mutex);
+        if (tcp_client_fd == sock) {
+            close(tcp_client_fd);
+            tcp_client_fd = -1;
+        }
+    }
+}
+
+// =======================================================================================================
+
 extern "C" bool data_relay_event_push(uint8_t event)
 {
     return event_queue.push(event);
@@ -172,8 +360,18 @@ static void handle_send_endpoint(void)
         ESP_LOGW(TAG, "Port indication failed");
         return;
     }
-    if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
-        ESP_LOGW(TAG, "UDP start event queue full");
+    // 模式与端口事件同源；端口已上报，按中继模式只启动对应链路。
+    system_state_lock();
+    const uint8_t relay_mode = system_state_get()->relay_mode;
+    system_state_unlock();
+    if (relay_mode == RELAY_MODE_UDP) {
+        if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
+            ESP_LOGW(TAG, "UDP start event queue full");
+        }
+    } else { // 默认 RELAY_MODE_TCP
+        if (!data_relay_event_push(TRANSMIT_EVENT_START_TCP)) {
+            ESP_LOGW(TAG, "TCP start event queue full");
+        }
     }
 }
 
@@ -228,6 +426,23 @@ static void handle_start_udp(void)
     udp_receive_thread.start("udp_receive", true, 5120);
 }
 
+static void handle_start_tcp(void)
+{
+    system_state_lock();
+    const uint16_t remote_port = system_state_get()->remote_port;
+    char remote_ip[16];
+    memcpy(remote_ip, system_state_get()->remote_ip, sizeof(remote_ip));
+    system_state_unlock();
+    remote_ip[sizeof(remote_ip) - 1] = '\0';
+
+    ESP_LOGI(TAG, "Start TCP client; remote=%s:%u", remote_ip, (unsigned)remote_port);
+    /* 客户端连接远端服务端；两端参数可能分批到达，未收齐时本次初始化失败，
+     * 等待下一次启动事件。初始化会等待旧线程退出，不能持有状态锁调用。 */
+    if (!data_relay_tcp_init(remote_ip, remote_port)) {
+        ESP_LOGW(TAG, "TCP relay init failed; remote=%s:%u", remote_ip, (unsigned)remote_port);
+    }
+}
+
 static void event_task(void)
 {
     uint8_t event = 0;
@@ -244,6 +459,9 @@ static void event_task(void)
         case TRANSMIT_EVENT_START_UDP:
             handle_start_udp();
             break;
+        case TRANSMIT_EVENT_START_TCP:
+            handle_start_tcp();
+            break;
         case TRANSMIT_EVENT_WIFI_STA:
             handle_start_sta();
             break;
@@ -251,6 +469,45 @@ static void event_task(void)
             break;
         }
     }
+}
+
+extern "C" bool data_relay_tcp_init(const char *remote_ip, uint16_t remote_port)
+{
+    struct in_addr destination_ip = {};
+    if (remote_ip == nullptr || remote_port == 0 ||
+        inet_pton(AF_INET, remote_ip, &destination_ip) != 1 ||
+        destination_ip.s_addr == htonl(INADDR_ANY)) {
+        return false;
+    }
+
+    // 先停三条线程再清理连接句柄，避免 recv/send/select 访问已关闭或已复用的 socket。
+    tcp_receive_thread.stop(true);
+    uart_tcp_send_thread.stop(true);
+    tcp_uart_send_thread.stop(true);
+
+    {
+        std::lock_guard<std::mutex> lk(tcp_client_mutex);
+        if (tcp_client_fd >= 0) {
+            close(tcp_client_fd);
+            tcp_client_fd = -1;
+        }
+    }
+
+    // 清空上次链路的残留数据，避免新连接建立后突发旧 UART/远端数据。
+    uart_tcp_queue.open();
+    tcp_data_queue.open();
+
+    // 连接参数按值保存，调用返回后不依赖传入 IP 字符串的生命周期；
+    // 实际 connect 由 tcp_client_task 异步执行并自动重连。
+    tcp_receive_thread.set_callback(tcp_client_task, destination_ip, remote_port);
+    uart_tcp_send_thread.set_callback(uart_tcp_send_task);
+    tcp_uart_send_thread.set_callback(tcp_uart_send_task);
+    tcp_receive_thread.start("tcp_client", true, 5120);
+    uart_tcp_send_thread.start("uart_tcp_send", true, 5120);
+    tcp_uart_send_thread.start("tcp_uart_send", true, 5120);
+
+    ESP_LOGI(TAG, "TCP relay initialized; remote=%s:%u", remote_ip, (unsigned)remote_port);
+    return true;
 }
 
 extern "C" esp_err_t data_relay_init(void)

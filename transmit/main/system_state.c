@@ -13,6 +13,7 @@ static system_state_t state = {
     .parity = BLE_CONFIG_PARITY_NONE,
     .local_ip = "0.0.0.0",
     .remote_ip = "0.0.0.0",
+    .relay_mode = RELAY_MODE_TCP,
 };
 static StaticSemaphore_t state_mutex_buffer;
 static SemaphoreHandle_t state_mutex;

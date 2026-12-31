@@ -8,4 +8,6 @@
 
 #define TRANSMIT_EVENT_WIFI_STA             4U /* BLE 密码写入→事件线程：快照凭据并连接 STA。 */
 
+#define TRANSMIT_EVENT_START_TCP            5U /* 发送端内部：按中继模式启动 TCP 客户端，连接远端服务端；与 START_UDP 二选一。 */
+
 #endif
