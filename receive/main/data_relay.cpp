@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cerrno>
 #include <cstring>
+#include <atomic>
+#include <mutex>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -45,6 +47,21 @@ ThreadSafeBoundedQueue<std::vector<uint8_t>> udp_data_queue(
     UDP_DATA_QUEUE_CAPACITY,
     ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
 
+// TCP 与 UDP 链路各自独立：CDC→TCP 与 TCP→CDC 均单独入队，避免两条链路互相抢占数据。
+// 收包上限与 UDP 保持一致（1024 字节），队列满时丢新包。
+constexpr size_t CDC_TCP_QUEUE_CAPACITY = CDC_DATA_QUEUE_CAPACITY;
+constexpr size_t TCP_DATA_QUEUE_CAPACITY = UDP_DATA_QUEUE_CAPACITY;
+constexpr size_t TCP_DATA_MAX_SIZE = UDP_DATA_MAX_SIZE;
+ThreadSafeBoundedQueue<std::vector<uint8_t>> cdc_tcp_queue(
+    CDC_TCP_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
+ThreadSafeBoundedQueue<std::vector<uint8_t>> tcp_data_queue(
+    TCP_DATA_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
+
+// 中继 I/O 线程统一栈预算；直接传给各线程，不再修改调用任务的 pthread 配置。
+constexpr size_t RELAY_IO_STACK_SIZE = 4096;
+
 // HID 队列保留 10 条报告，每条最多 64 字节；队列满时丢弃新数据。
 constexpr size_t HID_DATA_QUEUE_CAPACITY = 10;
 ThreadSafeBoundedQueue<std::vector<uint8_t>> hid_data_queue(
@@ -66,9 +83,18 @@ ThreadSafeBoundedQueue<uint8_t> event_queue(
 SafeThread cdc_receive_thread;
 SafeThread udp_receive_thread;
 SafeThread cdc_send_thread;
+SafeThread tcp_receive_thread;    // TCP 监听与接收
+SafeThread cdc_tcp_send_thread;   // CDC→TCP 发送
+SafeThread tcp_cdc_send_thread;   // TCP→CDC 发送
 SafeThread hid_receive_thread;
 SafeThread ble_receive_thread;
 SafeThread event_thread;
+
+// TCP 服务端仅维护一个已连接客户端；新连入替换旧连接。
+// 该句柄由 tcp_receive_task accept/关闭，发送线程持同一把锁读取并发送，
+// 避免 socket 关闭后被复用导致向新连接误写旧数据。
+static std::mutex tcp_client_mutex;
+static int tcp_client_fd = -1;
 
 // =====================================================================================
 
@@ -199,6 +225,10 @@ static void ble_receive_task(void)
             // 先发布端口再解锁投递；网络初始化由事件线程执行，不持状态锁等待。
             if (!data_relay_event_push(RECEIVER_EVENT_START_UDP)) {
                 ESP_LOGW("data_relay", "Failed to enqueue start UDP event");
+            }
+            // TCP 服务端与 UDP 共用已上报的本地端口，同时投递 TCP 启动事件。
+            if (!data_relay_event_push(RECEIVER_EVENT_START_TCP)) {
+                ESP_LOGW("data_relay", "Failed to enqueue start TCP event");
             }
             ESP_LOGI("data_relay", "Received remote UDP port=%lu", (unsigned long)port);
             break;
@@ -403,7 +433,12 @@ extern "C" bool data_relay_cdc_push(uint8_t *data, size_t length)
         return false;
     }
 
-    return cdc_data_queue.push(std::vector<uint8_t>(data, data + length));
+    // 两条链路各自持有独立副本；UDP 保持原有行为，TCP 仅在其已初始化时接收同一份数据。
+    const std::vector<uint8_t> packet(data, data + length);
+    const bool udp_enqueued = cdc_data_queue.push(packet);
+    const bool tcp_enqueued = cdc_tcp_queue.push(packet);
+
+    return udp_enqueued || tcp_enqueued;
 }
 
 static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_port)
@@ -427,6 +462,42 @@ static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_por
             } else {
                 // 保持当前逻辑：失败延时后取下一条，不额外加入当前数据重试流程。
                 SafeThread::msDelay(20);
+            }
+        }
+    }
+}
+
+// CDC→TCP 发送线程：非阻塞发送，短写时只续传后缀，有限次重试后仍发不完则丢弃剩余。
+// 无客户端连入时直接丢弃当前数据，避免旧 CDC 数据在下次连接建立后突发。
+static void cdc_tcp_send_task(void)
+{
+    std::vector<uint8_t> data;
+    constexpr uint32_t MAX_SEND_ATTEMPTS = 3;
+    while (cdc_tcp_send_thread.isRunning()) {
+        data.clear();
+        if (!cdc_tcp_queue.timed_pop(data, 20)) {
+            continue;
+        }
+
+        size_t sent_total = 0;
+        for (uint32_t attempt = 0; attempt < MAX_SEND_ATTEMPTS && sent_total < data.size(); ++attempt) {
+            bool retryable = false;
+            {
+                std::lock_guard<std::mutex> lk(tcp_client_mutex);
+                if (tcp_client_fd < 0) {
+                    break;
+                }
+                const ssize_t sent = send(tcp_client_fd, data.data() + sent_total,
+                                          data.size() - sent_total, MSG_DONTWAIT);
+                if (sent > 0) {
+                    sent_total += static_cast<size_t>(sent);
+                    retryable = sent_total < data.size();
+                } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    retryable = true;
+                }
+            }
+            if (retryable && attempt + 1 < MAX_SEND_ATTEMPTS) {
+                SafeThread::msDelay(10);
             }
         }
     }
@@ -468,6 +539,86 @@ static void udp_receive_task(int sockfd)
 
         // 队列复制整包数据；满时丢新包，不覆盖旧数据，也不等待消费者腾出空间。
         data_relay_udp_push(udp_receive_buffer, static_cast<size_t>(received));
+    }
+}
+
+// =====================================================================================
+
+static uint8_t tcp_receive_buffer[TCP_DATA_MAX_SIZE];
+
+// TCP 服务端接收线程：参考 udp_receive_task 的 select + 整包入队逻辑，
+// 额外负责 accept 与连接断开回收。只保留一个已连接客户端，新连入替换旧连接。
+static void tcp_receive_task(int listen_fd)
+{
+    while (tcp_receive_thread.isRunning()) {
+        // select 会修改集合和超时值，每次等待前必须重新设置。
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(listen_fd, &read_fds);
+        int max_fd = listen_fd;
+        int client_fd = -1;
+        {
+            std::lock_guard<std::mutex> lk(tcp_client_mutex);
+            client_fd = tcp_client_fd;
+            if (client_fd >= 0) {
+                FD_SET(client_fd, &read_fds);
+                if (client_fd > max_fd) {
+                    max_fd = client_fd;
+                }
+            }
+        }
+
+        // 200 ms 超时兼顾新连接、断开回收和 stop(true) 时及时退出。
+        struct timeval timeout = {};
+        timeout.tv_usec = 200000;
+        const int ready = select(max_fd + 1, &read_fds, nullptr, nullptr, &timeout);
+        if (ready < 0) {
+            SafeThread::msDelay(20);
+            continue;
+        }
+        if (ready == 0) {
+            continue;
+        }
+
+        // 先处理旧客户端数据，再处理新连入，避免同一轮 accept 替换连接后误用已关闭的旧 fd。
+        if (client_fd >= 0 && FD_ISSET(client_fd, &read_fds)) {
+            const ssize_t received = recv(client_fd, tcp_receive_buffer, sizeof(tcp_receive_buffer), 0);
+            if (received > 0) {
+                // 与 UDP 一致：整包复制入队，满时丢新包，不覆盖旧数据。
+                data_relay_tcp_push(tcp_receive_buffer, static_cast<size_t>(received));
+            } else if (received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                // 对端关闭或连接出错：回收客户端句柄，回到等待连入状态。
+                std::lock_guard<std::mutex> lk(tcp_client_mutex);
+                if (tcp_client_fd == client_fd) {
+                    close(tcp_client_fd);
+                    tcp_client_fd = -1;
+                    ESP_LOGI("data_relay", "TCP client disconnected");
+                }
+            }
+        }
+
+        if (FD_ISSET(listen_fd, &read_fds)) {
+            struct sockaddr_in client_addr = {};
+            socklen_t addr_len = sizeof(client_addr);
+            const int accepted = accept(listen_fd,
+                                        reinterpret_cast<struct sockaddr *>(&client_addr),
+                                        &addr_len);
+            if (accepted >= 0) {
+                const int flags = fcntl(accepted, F_GETFL, 0);
+                if (flags < 0 || fcntl(accepted, F_SETFL, flags | O_NONBLOCK) < 0) {
+                    close(accepted);
+                } else {
+                    std::lock_guard<std::mutex> lk(tcp_client_mutex);
+                    if (tcp_client_fd >= 0) {
+                        close(tcp_client_fd);
+                    }
+                    tcp_client_fd = accepted;
+                    ESP_LOGI("data_relay", "TCP client connected");
+                }
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                SafeThread::msDelay(20);
+            }
+        }
     }
 }
 
@@ -518,12 +669,22 @@ extern "C" bool data_relay_udp_push(const uint8_t *data, size_t length)
     return udp_data_queue.push(std::vector<uint8_t>(data, data + length));
 }
 
-static void cdc_send_task(void)
+extern "C" bool data_relay_tcp_push(const uint8_t *data, size_t length)
+{
+    if (data == nullptr || length == 0) {
+        return false;
+    }
+
+    return tcp_data_queue.push(std::vector<uint8_t>(data, data + length));
+}
+
+// UDP/TCP→CDC 共用同一发送流程：取队列、最多 3 次尝试、只续传尚未入队的后缀。
+static void network_to_cdc_loop(ThreadSafeBoundedQueue<std::vector<uint8_t>> &queue, SafeThread &thread)
 {
     std::vector<uint8_t> data;
-    while (cdc_send_thread.isRunning()) {
+    while (thread.isRunning()) {
         data.clear();
-        if (!udp_data_queue.timed_pop(data, 20)) {
+        if (!queue.timed_pop(data, 20)) {
             continue;
         }
 
@@ -536,6 +697,16 @@ static void cdc_send_task(void)
             
         }
     }
+}
+
+static void cdc_send_task(void)
+{
+    network_to_cdc_loop(udp_data_queue, cdc_send_thread);
+}
+
+static void tcp_cdc_send_task(void)
+{
+    network_to_cdc_loop(tcp_data_queue, tcp_cdc_send_thread);
 }
 
 // =====================================================================================
@@ -614,6 +785,17 @@ static void handle_start_udp(void)
     /* 状态中没有本地 IP，监听所有网卡；初始化会等待旧线程退出，不能持有状态锁调用。 */
     if (!data_relay_udp_init("0.0.0.0", local_port, remote_ip, remote_port)) {
         ESP_LOGE("data_relay", "Failed to initialize data relay; local_port=%u remote=%s:%u", (unsigned)local_port, remote_ip, (unsigned)remote_port);
+    }
+}
+
+static void handle_start_tcp(void)
+{
+    const uint16_t local_port = ensure_local_port();
+    ESP_LOGI("data_relay", "Start TCP server; local_port=%u", (unsigned)local_port);
+    /* 与 UDP 复用已上报的本地端口（TCP/UDP 端口空间独立），监听所有网卡；
+     * 初始化会等待旧线程退出，不能持有状态锁调用。 */
+    if (!data_relay_tcp_init("0.0.0.0", local_port)) {
+        ESP_LOGE("data_relay", "Failed to initialize TCP relay; local_port=%u", (unsigned)local_port);
     }
 }
 
@@ -786,6 +968,9 @@ static void event_task(void)
         case RECEIVER_EVENT_START_UDP:
             handle_start_udp();
             break;
+        case RECEIVER_EVENT_START_TCP:
+            handle_start_tcp();
+            break;
         case RECEIVER_EVENT_SEND_LOCAL_ENDPOINT:
             handle_send_local_endpoint();
             break;
@@ -839,6 +1024,92 @@ static int udp_init(struct in_addr receive_ip, uint16_t receive_port)
     return sockfd;
 }
 
+static int tcp_init(struct in_addr listen_ip, uint16_t listen_port)
+{
+    const int listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listen_fd < 0) {
+        ESP_LOGE("data_relay", "创建 TCP socket 失败");
+        return -1;
+    }
+
+    // 允许重启后立即重绑同一端口；失败仅记录，不放弃监听。
+    int reuse = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    // 保留已有标志，仅增加非阻塞模式；配置失败时回收本次创建的句柄。
+    const int flags = fcntl(listen_fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        ESP_LOGE("data_relay", "设置 TCP 非阻塞模式失败");
+        close(listen_fd);
+        return -1;
+    }
+
+    struct sockaddr_in local_address = {};
+    local_address.sin_family = AF_INET;
+    local_address.sin_addr = listen_ip;
+    local_address.sin_port = htons(listen_port);
+    if (bind(listen_fd, reinterpret_cast<const struct sockaddr *>(&local_address),
+             sizeof(local_address)) < 0) {
+        ESP_LOGE("data_relay", "绑定 TCP 监听地址失败");
+        close(listen_fd);
+        return -1;
+    }
+    // 单客户端模型，backlog 为 1；监听失败不发布不可用句柄，允许下一次初始化重试。
+    if (listen(listen_fd, 1) < 0) {
+        ESP_LOGE("data_relay", "TCP 监听失败");
+        close(listen_fd);
+        return -1;
+    }
+
+    return listen_fd;
+}
+
+extern "C" bool data_relay_tcp_init(const char *listen_ip, uint16_t listen_port)
+{
+    static int listen_fd = -1;
+
+    struct in_addr local_ip = {};
+    if (listen_ip == nullptr || listen_port == 0 ||
+        inet_pton(AF_INET, listen_ip, &local_ip) != 1) {
+        return false;
+    }
+
+    // 先停三条线程再关闭 socket，避免 recv/send/select 访问已关闭或已复用的句柄。
+    tcp_receive_thread.stop(true);
+    cdc_tcp_send_thread.stop(true);
+    tcp_cdc_send_thread.stop(true);
+
+    {
+        std::lock_guard<std::mutex> lk(tcp_client_mutex);
+        if (tcp_client_fd >= 0) {
+            close(tcp_client_fd);
+            tcp_client_fd = -1;
+        }
+    }
+    if (listen_fd >= 0) {
+        close(listen_fd);
+        listen_fd = -1;
+    }
+    listen_fd = tcp_init(local_ip, listen_port);
+    if (listen_fd < 0) {
+        return false;
+    }
+
+    cdc_tcp_queue.open();
+    tcp_data_queue.open();
+
+    tcp_receive_thread.set_callback(tcp_receive_task, listen_fd);
+    cdc_tcp_send_thread.set_callback(cdc_tcp_send_task);
+    tcp_cdc_send_thread.set_callback(tcp_cdc_send_task);
+
+    tcp_receive_thread.start("tcp_receive", true, RELAY_IO_STACK_SIZE);
+    cdc_tcp_send_thread.start("cdc_tcp_send", true, RELAY_IO_STACK_SIZE);
+    tcp_cdc_send_thread.start("tcp_cdc_send", true, RELAY_IO_STACK_SIZE);
+
+    ESP_LOGI("data_relay", "TCP relay initialized; listen=%s:%u io_stack=%u",
+             listen_ip, (unsigned)listen_port, (unsigned)RELAY_IO_STACK_SIZE);
+    return true;
+}
+
 extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_port,
                                     const char *send_ip, uint16_t send_port)
 {
@@ -872,12 +1143,12 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     cdc_send_thread.set_callback(cdc_send_task);
     
     // 栈大小直接传给各线程，不再修改调用任务的 pthread 配置。
-    udp_receive_thread.start("udp_receive", true, 4096);
-    cdc_receive_thread.start("cdc_receive", true, 4096);
-    cdc_send_thread.start("cdc_send", true, 4096);
+    udp_receive_thread.start("udp_receive", true, RELAY_IO_STACK_SIZE);
+    cdc_receive_thread.start("cdc_receive", true, RELAY_IO_STACK_SIZE);
+    cdc_send_thread.start("cdc_send", true, RELAY_IO_STACK_SIZE);
 
     ESP_LOGI("data_relay", "Data relay initialized; local=%s:%u remote=%s:%u io_stack=%u",
-             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port, (unsigned)4096);
+             receive_ip, (unsigned)receive_port, send_ip, (unsigned)send_port, (unsigned)RELAY_IO_STACK_SIZE);
 
     return true;
 }
