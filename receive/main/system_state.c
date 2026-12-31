@@ -7,6 +7,9 @@
 #include "nvs.h"
 
 static system_state_t state = {
+    /* 设备角色由角色 GPIO 在 role_detect_init 中写入；开机先按接收端占位。 */
+    .device_role = DEVICE_ROLE_RECEIVER,
+
     .ble_conn_handle = BLE_HS_CONN_HANDLE_NONE,
 
     .ssid = "",
@@ -16,7 +19,9 @@ static system_state_t state = {
     .remote_ip = "",
     .remote_port = 0,
     .relay_mode = RELAY_MODE_TCP,
-    /* 与发送端默认 UART 参数一致；后续修改须持状态锁，再按需调用发送函数。 */
+    .wifi_connected = false,
+    .local_ip = "0.0.0.0",
+    /* 双角色共用默认 UART 参数；后续修改须持状态锁，再按需调用发送函数。 */
     .baud_rate = 115200,
     .data_bits = 8,
     .stop_bits = BLE_CONFIG_STOP_BITS_1,

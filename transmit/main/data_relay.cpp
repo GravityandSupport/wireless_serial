@@ -65,7 +65,7 @@ extern "C" bool data_relay_uart_push(const uint8_t *data, size_t length)
     return uart_tcp_queue.push(packet);
 }
 
-extern "C" bool data_relay_tcp_push(const uint8_t *data, size_t length)
+extern "C" bool transmit_relay_tcp_push(const uint8_t *data, size_t length)
 {
     if (data == nullptr || length == 0) {
         return false;
@@ -92,7 +92,7 @@ static void uart_receive_task(int sock, struct sockaddr_in destination)
 
 // =======================================================================================================
 
-extern "C" bool data_relay_udp_push(const uint8_t *data, size_t length)
+extern "C" bool transmit_relay_udp_push(const uint8_t *data, size_t length)
 {
     if (data == nullptr || length == 0 || length > TRANSMIT_UDP_UART_SIZE) {
         return false;
@@ -137,7 +137,7 @@ static void udp_receive_task(int sock, struct sockaddr_in destination)
         if (length > 0 && length <= TRANSMIT_UDP_UART_SIZE &&
             peer.sin_port == destination.sin_port && peer.sin_addr.s_addr == destination.sin_addr.s_addr) {
             // 多读一字节识别超长报文；仅接收配置的对端，队列满时丢新包。
-            data_relay_udp_push(data.data(), static_cast<size_t>(length));
+            transmit_relay_udp_push(data.data(), static_cast<size_t>(length));
         }
     }
 }
@@ -276,7 +276,7 @@ static void tcp_client_task(struct in_addr remote_ip, uint16_t remote_port)
         // TCP 为字节流，无整包边界；读到多少入队多少，与接收端 TCP 路径一致。
         const ssize_t received = recv(sock, data.data(), data.size(), 0);
         if (received > 0) {
-            data_relay_tcp_push(data.data(), static_cast<size_t>(received));
+            transmit_relay_tcp_push(data.data(), static_cast<size_t>(received));
         } else if (received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
             // 对端关闭或连接出错：回收连接并回到重连等待状态。
             std::lock_guard<std::mutex> lk(tcp_client_mutex);
@@ -289,7 +289,7 @@ static void tcp_client_task(struct in_addr remote_ip, uint16_t remote_port)
         }
     }
 
-    // 线程退出时回收本线程建立的连接；data_relay_tcp_init 已先 stop 本线程再清理残留句柄。
+    // 线程退出时回收本线程建立的连接；transmit_relay_tcp_init 已先 stop 本线程再清理残留句柄。
     if (sock >= 0) {
         std::lock_guard<std::mutex> lk(tcp_client_mutex);
         if (tcp_client_fd == sock) {
@@ -301,7 +301,7 @@ static void tcp_client_task(struct in_addr remote_ip, uint16_t remote_port)
 
 // =======================================================================================================
 
-extern "C" bool data_relay_event_push(uint8_t event)
+extern "C" bool transmit_relay_event_push(uint8_t event)
 {
     return event_queue.push(event);
 }
@@ -365,11 +365,11 @@ static void handle_send_endpoint(void)
     const uint8_t relay_mode = system_state_get()->relay_mode;
     system_state_unlock();
     if (relay_mode == RELAY_MODE_UDP) {
-        if (!data_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
+        if (!transmit_relay_event_push(TRANSMIT_EVENT_START_UDP)) {
             ESP_LOGW(TAG, "UDP start event queue full");
         }
     } else { // 默认 RELAY_MODE_TCP
-        if (!data_relay_event_push(TRANSMIT_EVENT_START_TCP)) {
+        if (!transmit_relay_event_push(TRANSMIT_EVENT_START_TCP)) {
             ESP_LOGW(TAG, "TCP start event queue full");
         }
     }
@@ -438,7 +438,7 @@ static void handle_start_tcp(void)
     ESP_LOGI(TAG, "Start TCP client; remote=%s:%u", remote_ip, (unsigned)remote_port);
     /* 客户端连接远端服务端；两端参数可能分批到达，未收齐时本次初始化失败，
      * 等待下一次启动事件。初始化会等待旧线程退出，不能持有状态锁调用。 */
-    if (!data_relay_tcp_init(remote_ip, remote_port)) {
+    if (!transmit_relay_tcp_init(remote_ip, remote_port)) {
         ESP_LOGW(TAG, "TCP relay init failed; remote=%s:%u", remote_ip, (unsigned)remote_port);
     }
 }
@@ -471,7 +471,7 @@ static void event_task(void)
     }
 }
 
-extern "C" bool data_relay_tcp_init(const char *remote_ip, uint16_t remote_port)
+extern "C" bool transmit_relay_tcp_init(const char *remote_ip, uint16_t remote_port)
 {
     struct in_addr destination_ip = {};
     if (remote_ip == nullptr || remote_port == 0 ||
@@ -510,7 +510,7 @@ extern "C" bool data_relay_tcp_init(const char *remote_ip, uint16_t remote_port)
     return true;
 }
 
-extern "C" esp_err_t data_relay_init(void)
+extern "C" esp_err_t transmit_relay_init(void)
 {
     event_thread.set_callback(event_task);
     uart_send_thread.set_callback(uart_send_task);

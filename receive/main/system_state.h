@@ -17,9 +17,18 @@ extern "C" {
 #define RELAY_MODE_TCP 0U
 #define RELAY_MODE_UDP 1U
 
+/* 设备角色宏：合并固件在开机时读取角色 GPIO 电平写入 device_role。
+ * RELAY_MODE 同理取小值为默认，便于零初始化回落。 */
+#define DEVICE_ROLE_RECEIVER 0U    /* 接收端：USB CDC/HID + Wi-Fi AP + BLE 主机扫描连接。 */
+#define DEVICE_ROLE_TRANSMITTER 1U /* 发送端：UART + Wi-Fi STA + BLE 外设广播。 */
+
 /* 系统状态类型在此定义，实际对象只在 system_state.c 中以 static 变量保存。
  */
 typedef struct {
+    /* 设备角色：DEVICE_ROLE_RECEIVER 或 DEVICE_ROLE_TRANSMITTER。
+     * 开机由角色 GPIO 电平写入；电平变化中断直接重启重新读取。读写持系统状态锁。 */
+    uint8_t device_role;
+
     ble_addr_t await_ble_mac; // 准备连接到的蓝牙地址，事件组触发后会连接到这上地址的蓝牙
 
     // 蓝牙句柄
@@ -36,21 +45,27 @@ typedef struct {
     uint16_t ble_config_handle; /* 通用配置读/写/indicate 特征值句柄。 */
     uint16_t ble_config_cccd_handle; /* 通用配置订阅描述符，不能假定为 value_handle + 1。 */
 
-    /* 自定义 Wi-Fi 配置，长度以字节计，额外一字节保存结尾 NUL；读写时持状态锁。 */
+    /* Wi-Fi 凭据双角色共用：接收端角色为 AP 凭据（use_custom_wifi_credentials 控制
+     * 自定义或随机生成）；发送端角色为 STA 凭据（BLE 写入密码后投递连接事件）。
+     * 长度以字节计，额外一字节保存结尾 NUL；读写时持状态锁。 */
     char ssid[WIFI_SSID_MAX + 1];
     char pass[WIFI_PASSWORD_MAX + 1];
     bool use_custom_wifi_credentials; /* false：AP 事件中生成随机凭据；true：使用上面的自定义值。 */
 
-    uint16_t local_port; /* 本地udp监听端口号 */
+    uint16_t local_port; /* 本地 UDP/TCP 监听端口号，双角色共用。 */
 
-    /* CDC→UDP 的目标 IPv4 文本（点分十进制，最多 15 字符 + NUL）和 UDP 端口；
-     * 由通用 BLE 配置的二进制 IP/端口帧赋值，读取/写入时持有系统状态锁。 */
+    /* 中继对端 IPv4/端口，双角色共用：接收端由 BLE 通用配置帧赋值；发送端由 GATT 写入。
+     * 读取/写入时持有系统状态锁。 */
     char remote_ip[16];
     uint16_t remote_port;
 
-    /* 中继链路模式：RELAY_MODE_TCP 或 RELAY_MODE_UDP；决定端口帧触发 UDP/TCP 启动事件
-     * 及 CDC 数据投递的目标队列。开机时从 NVS 加载，缺键回落 RELAY_MODE_TCP；读写持系统状态锁。 */
+    /* 中继链路模式：RELAY_MODE_TCP 或 RELAY_MODE_UDP；双角色共用并从 NVS 加载，
+     * 决定端口帧/GATT 端口写入触发 UDP/TCP 启动事件及数据投递的目标队列。 */
     uint8_t relay_mode;
+
+    /* 以下字段仅发送端角色使用；合并结构保留独立字段，避免角色内语义混淆。 */
+    bool wifi_connected; /* 已关联 AP，并且已取得 IP。 */
+    char local_ip[16]; /* 本机 STA 点分 IPv4；未取得 IP 时为 0.0.0.0。 */
 
     bool dtr_state; /* USB CDC DTR 信号状态，true 表示主机已打开端口。 */
     bool rts_state; /* USB CDC RTS 信号状态，true 表示主机已准备接收数据。 */

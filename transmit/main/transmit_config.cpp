@@ -133,7 +133,7 @@ int transmit_config_access(uint16_t conn, uint16_t attr,
             state->stop_bits = data[5];
             state->parity = data[6];
             system_state_unlock();
-            if (!data_relay_event_push(TRANSMIT_EVENT_UART_CONFIG_RECEIVED)) {
+            if (!transmit_relay_event_push(TRANSMIT_EVENT_UART_CONFIG_RECEIVED)) {
                 return BLE_ATT_ERR_INSUFFICIENT_RES;
             }
             break;

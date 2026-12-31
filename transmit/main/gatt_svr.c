@@ -251,7 +251,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             memset(system_state_get()->pass, 0, sizeof(system_state_get()->pass));
             memcpy(system_state_get()->pass, pass, strlen(pass) + 1);
             system_state_unlock();
-            return data_relay_event_push(TRANSMIT_EVENT_WIFI_STA) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+            return transmit_relay_event_push(TRANSMIT_EVENT_WIFI_STA) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
         if (ble_uuid_cmp(uuid, &gatt_svr_ipv4_uuid.u) == 0) {
             rc = gatt_svr_write_text(ctxt->om, text, sizeof(text));
@@ -279,7 +279,7 @@ gatt_svc_access(uint16_t conn_handle, uint16_t attr_handle,
             system_state_lock();
             system_state_get()->remote_port = (uint16_t)strtoul(text, NULL, 10);
             system_state_unlock();
-            if (!data_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) return BLE_ATT_ERR_INSUFFICIENT_RES;
+            if (!transmit_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) return BLE_ATT_ERR_INSUFFICIENT_RES;
 
             ESP_LOGI(TAG, "Port set to: %s", text);
             return 0;

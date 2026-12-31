@@ -50,7 +50,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     }
     system_state_unlock();
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP){
-        if (!data_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) {
+        if (!transmit_relay_event_push(TRANSMIT_EVENT_SEND_ENDPOINT)) {
             ESP_LOGW(TAG, "Endpoint send event queue full");
         }
     }

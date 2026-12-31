@@ -37,7 +37,7 @@ void app_main(void)
     ESP_ERROR_CHECK(system_state_init());
     ESP_ERROR_CHECK(transmit_wifi_init());
     /* 先建立中继消费线程，再开启 UART 和 BLE 生产者。 */
-    ESP_ERROR_CHECK(data_relay_init());
+    ESP_ERROR_CHECK(transmit_relay_init());
     ESP_ERROR_CHECK(transmit_uart_init());
     ESP_ERROR_CHECK(transmit_connect_init());
 }
