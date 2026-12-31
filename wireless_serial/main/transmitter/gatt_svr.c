@@ -33,7 +33,7 @@
 #include "data_relay.h"
 #include "transmit_config.h"
 #include "system_state.h"
-#include "../../common/ble_config.h"
+#include "ble_config.h"
 
 static const char *TAG = "gatt_svr";
 

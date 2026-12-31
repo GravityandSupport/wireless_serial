@@ -10,4 +10,5 @@ list(APPEND EXTRA_COMPONENT_DIRS
      "$ENV{IDF_PATH}/examples/bluetooth/nimble/common/nimble_peripheral_utils")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(wireless_receive)
+# 项目名即固件名：构建产物为 build/wireless_serial.bin（bootloader/分区表文件名不受影响）。
+project(wireless_serial)

@@ -11,14 +11,14 @@
 #include "esp_vfs_dev.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
-#include "../../receive/main/ThreadSafeBoundedQueue.h"
-#include "../../receive/main/safe_thread.h"
+#include "ThreadSafeBoundedQueue.h"
+#include "safe_thread.h"
 #include "sdkconfig.h"
 #include "data_relay.h"
 #include "soc/uart_reg.h"
 #include "soc/gpio_reg.h"
 #include "soc/gpio_sig_map.h"
-#include "../../common/ble_config.h"
+#include "ble_config.h"
 
 #define DATA_UART UART_NUM_1
 static const char *TAG = "transmit_uart";

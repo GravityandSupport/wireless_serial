@@ -388,9 +388,10 @@ UDP 提交失败保留队头并延时重试。UDP 本身不保证到达、顺序
 BLE 仍下发原有 IP/UDP 监听端口，不新增或改变配置帧。两端必须同时更新固件，旧裸 UDP 不兼容。
 编译均使用用户提供的 receive/main/ikcp.c、ikcp.h 同一份源码，未修改第三方算法文件。
 
-共用配置在 common/kcp_transport.h：固定 conv=0x53455231，MTU=1200（含 KCP 头），
+共用配置原在 common/kcp_transport.h（固定 conv=0x53455231，MTU=1200（含 KCP 头），
 消息模式，单消息上限 1024 字节（小于 MSS=1176），发送窗口 32、接收窗口 128，
-nodelay(1,10,2,0)，保留拥塞控制。KCP 原生头字段按算法自身的小端格式，
+nodelay(1,10,2,0)，保留拥塞控制）。当前实现已回到裸 UDP，kcp_transport.h 文件已删除，
+以上参数仅为历史记录。KCP 原生头字段按算法自身的小端格式，
 不使用 BLE 配置的大端业务整数格式。conv 是双方约定的会话标识，不是鉴权信息。
 
 每个设备使用实际绑定并通过 BLE 公布的同一个 UDP socket 输出数据、ACK、探测和重传。
@@ -442,7 +443,7 @@ stop/start 仅关闭/重建底层 socket，保留 KCP 状态、应用队列和�
   disconnect/set_config/connect，不调用 esp_wifi_start/stop。不等待关联/DHCP，ATT 成功只代表入队。
   凭据及连接/IP 标志统一在 system_state_t，原凭据存取和 Wi-Fi 状态查询接口、自定义事件已删除。
   默认 Wi-Fi/IP 回调负责状态及有限重连，保留原 menuconfig 配置键；UUID、文本编码和线协议不变。
-  BLE 通用配置常量统一位于 common/ble_config.h；接收端 receiver_def.h 包含该公共头，原调用入口兼容。
+  BLE 通用配置常量统一位于 wireless_serial/main/ble_config.h；接收端 receiver_def.h 包含该公共头，原调用入口兼容。
 - tests/run_transmit_relay_test.py 编译完整中继源文件并运行真实有界队列、SafeThread 和回环 UDP，
   检查复制/FIFO/满队列、发送失败重试、对端过滤、超长包、UART 部分发送及断网恢复。
   这些主机检查不替代 ESP-IDF 固件编译、RTOS 调度与双设备硬件验证。

@@ -5,8 +5,8 @@
 #include <chrono>
 #include <mutex>
 #include <string.h>
-#include "../../common/ble_config.h"
-#include "../../receive/main/KeyWaitQueue.h"
+#include "ble_config.h"
+#include "KeyWaitQueue.h"
 
 static KeyWaitQueue<uint16_t, uint8_t> send_result_queue;
 // 发送函数串行执行，与 NOTIFY_TX 回调共用同一个结果键。

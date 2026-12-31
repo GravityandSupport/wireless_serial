@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../common/ble_config.h"
+#include "ble_config.h"
 
 // 事件编号逐条入队，不是事件位掩码，不支持按位或组合投递。
 #define RECEIVER_EVENT_1 1U // 事件1：预留业务事件，由独立处理函数执行。

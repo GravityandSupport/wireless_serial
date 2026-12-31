@@ -15,7 +15,7 @@
 static const char *TAG = "receiver_connect";
 /* 有界等待旧链路回调，超时保留旧状态，不能带着旧链路继续发起连接。 */
 #define BLE_DISCONNECT_WAIT_MS 5000U
-/* 与 transmit/main/gatt_svr.c 的 gatt_svr_svc_uuid 保持一致。 */
+/* 与 receive/main/transmitter/gatt_svr.c 的 gatt_svr_svc_uuid 保持一致。 */
 static const ble_uuid128_t service_uuid = BLE_UUID128_INIT(
     0x81, 0x7d, 0x20, 0xb4, 0x91, 0x63, 0x46, 0xa2,
     0x9e, 0x70, 0xa1, 0x65, 0x01, 0x00, 0x55, 0x57);

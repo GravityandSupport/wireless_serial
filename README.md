@@ -1,6 +1,6 @@
 # wireless_serial
 
-ESP32 发送端与 ESP32-S3 接收端的无线串口工程。两端共用 `common` 协议定义，以及 `receive/main` 中的线程和队列实现，请完整克隆仓库。
+ESP32 发送端与 ESP32-S3 接收端已合并为同一固件工程（`wireless_serial/`），开机由角色 GPIO 电平决定运行哪种角色；两端共用的 BLE 配置协议常量在 `wireless_serial/main/ble_config.h`，线程和队列实现同目录共享。
 
 ## 开发环境与硬件
 

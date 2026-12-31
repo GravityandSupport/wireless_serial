@@ -40,7 +40,7 @@
   删除私有凭据、存取/状态查询接口及自定义 ESP Wi-Fi 事件。
   默认 Wi-Fi/IP 事件更新全局 wifi_connected/wifi_has_ip/local_ip，保留有限重连；状态和重试计数使用系统状态锁，
   保留 CONFIG_RECEIVE_WIFI_* 配置键。中继等到有 IP 才创建 socket；UDP 只维护 local_port。
-- BLE 配置宏提到 common/ble_config.h，receiver_def.h 包含公共头保留兼容；线协议不变。
+- BLE 配置宏位于 wireless_serial/main/ble_config.h（原 common/ble_config.h 已并入工程），receiver_def.h 包含该头；线协议不变。
   transmit_config.c 保留 NimBLE 线程内的 indication 状态和先 IP 后端口确认顺序。
 - 当前两端实际源码为裸 UDP，本次不恢复 KCP；下文旧 KCP 迁移记录不代表当前实现。
   Wi-Fi 断开时中继撤销端口并关闭 socket，重连复用端口或冲突重选，两个队列及在途包保留。
@@ -176,7 +176,7 @@
 
 ## KCP 迁移（2026-12-15，覆盖前述裸 UDP 转发细节）
 
-- 两端使用用户的 receive/main/ikcp.c/.h 同一份源码，公共参数/适配在 common/kcp_transport.h。
+- 两端使用用户的 receive/main/ikcp.c/.h 同一份源码，公共参数/适配原在 common/kcp_transport.h（该文件已随 common/ 目录删除，仅历史记录）。
   conv=0x53455231，MTU1200、单消息最大1024、消息模式、窗口32/128、nodelay(1,10,2,0)。
 - 原 UDP API 名和 BLE 端点帧保留，底层变为 KCP over UDP，不兼容裸 UDP，必须同时更新两端。
   双向由实际公布监听 socket 收发，输入只接受配置的对端 IP/端口，select 10ms 周期驱动 update。

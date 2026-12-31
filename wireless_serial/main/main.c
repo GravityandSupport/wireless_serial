@@ -31,7 +31,7 @@
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
 #include "receiver_usb.h"
-#include "data_relay.h"
+#include "receiver/data_relay.h"
 #include "receiver_connect.h"
 #include "receiver_events.h"
 #include "receiver_scan.h"
@@ -44,7 +44,7 @@
 #include "wifi_station.h"
 #include "transmit_uart.h"
 #include "transmit_connect.h"
-#include "../../transmit/main/data_relay.h"
+#include "transmitter/data_relay.h"
 #include "role_detect.h"
 
 static const char *TAG = "receiver";

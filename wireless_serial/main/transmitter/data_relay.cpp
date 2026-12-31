@@ -15,9 +15,9 @@
 #include "system_state.h"
 #include "wifi_station.h"
 #include "transmit_config.h"
-#include "../../common/ble_config.h"
-#include "../../receive/main/ThreadSafeBoundedQueue.h"
-#include "../../receive/main/safe_thread.h"
+#include "ble_config.h"
+#include "ThreadSafeBoundedQueue.h"
+#include "safe_thread.h"
 
 static const char *TAG = "data_relay";
 using DataQueue = ThreadSafeBoundedQueue<std::vector<uint8_t>>;
@@ -248,6 +248,7 @@ static void tcp_client_task(struct in_addr remote_ip, uint16_t remote_port)
             sock = tcp_connect(destination);
             if (sock < 0) {
                 // 服务端尚未就绪或网络不可达：退避后重试，保持线程可响应 stop。
+                ESP_LOGW(TAG, "TCP connect failed; errno=%d retry in 1s", errno);
                 SafeThread::msDelay(1000);
                 continue;
             }

@@ -114,7 +114,7 @@ SSID 非空、密码内容规则由事件线程调用的 `transmit_wifi_start()`
 | `02` | `BLE_CONFIG_FUNC_IPV4` | 发送端→接收端，Indication | `04` | IPv4 网络序 4 字节 |
 | `03` | `BLE_CONFIG_FUNC_UDP_PORT` | 发送端→接收端，Indication | `04` | 四字节无符号大端端口，1000..9999 |
 
-三个功能码、长度和字节序与 `common/ble_config.h` 及两端实现一致。方向由协议约定，不由项目角色名称推断。
+三个功能码、长度和字节序与 `wireless_serial/main/ble_config.h` 及两端实现一致。方向由协议约定，不由项目角色名称推断。
 
 ## 6. UART 配置：01/07
 
@@ -324,19 +324,19 @@ sequenceDiagram
 
 | 文件 | 核对入口 |
 | --- | --- |
-| [公共协议常量](../common/ble_config.h) | UUID、帧上限、功能码、UART 编码 |
-| [发送端 GATT](../transmit/main/gatt_svr.c) | gatt_svr_svcs、gatt_svr_write_text、gatt_svc_access |
-| [发送端通用配置](../transmit/main/transmit_config.cpp) | transmit_config_write、transmit_ble_send_data、transmit_config_gap_event、transmit_config_access |
-| [发送端配置接口](../transmit/main/transmit_config.h) | 对外接口及旧 pending 注释 |
-| [发送端中继](../transmit/main/data_relay.cpp) | handle_uart_config_received、handle_send_endpoint、handle_start_udp |
-| [发送端 UART](../transmit/main/transmit_uart.cpp) | transmit_uart_request_config、uart_apply_requested_config |
-| [发送端 UART 头文件](../transmit/main/transmit_uart.h) | 配置队列旧注释 |
-| [发送端 STA](../transmit/main/wifi_station.c) | transmit_wifi_start、GOT_IP 分支 |
-| [发送端连接](../transmit/main/transmit_connect.c) | GAP 分发、断连重启 |
-| [接收端连接](../receive/main/receiver_connect.c) | UUID／属性／CCCD 发现、connection_gap_event |
-| [接收端中继](../receive/main/data_relay.cpp) | receiver_config_write、receiver_send_uart_config、ble_receive_task、CCCD／凭据／端点事件 |
-| [接收端发送](../receive/main/receiver_send.cpp) | SEND_WAIT_MS、write_complete、receiver_ble_send_data |
-| [接收端发送头文件](../receive/main/receiver_send.h) | 100 ms 旧注释 |
-| [接收端 AP](../receive/main/wifi_ap.c) | wifi_credentials_valid、ap_event |
-| [接收端 CDC](../receive/main/receiver_usb.c) | on_line_coding_changed |
-| [共享等待队列](../receive/main/KeyWaitQueue.h) | push、pop、有效期、独占消费、clear |
+| [公共协议常量](../wireless_serial/main/ble_config.h) | UUID、帧上限、功能码、UART 编码 |
+| [发送端 GATT](../wireless_serial/main/transmitter/gatt_svr.c) | gatt_svr_svcs、gatt_svr_write_text、gatt_svc_access |
+| [发送端通用配置](../wireless_serial/main/transmitter/transmit_config.cpp) | transmit_config_write、transmit_ble_send_data、transmit_config_gap_event、transmit_config_access |
+| [发送端配置接口](../wireless_serial/main/transmitter/transmit_config.h) | 对外接口及旧 pending 注释 |
+| [发送端中继](../wireless_serial/main/transmitter/data_relay.cpp) | handle_uart_config_received、handle_send_endpoint、handle_start_udp |
+| [发送端 UART](../wireless_serial/main/transmitter/transmit_uart.cpp) | transmit_uart_request_config、uart_apply_requested_config |
+| [发送端 UART 头文件](../wireless_serial/main/transmitter/transmit_uart.h) | 配置队列旧注释 |
+| [发送端 STA](../wireless_serial/main/transmitter/wifi_station.c) | transmit_wifi_start、GOT_IP 分支 |
+| [发送端连接](../wireless_serial/main/transmitter/transmit_connect.c) | GAP 分发、断连重启 |
+| [接收端连接](../wireless_serial/main/receiver/receiver_connect.c) | UUID／属性／CCCD 发现、connection_gap_event |
+| [接收端中继](../wireless_serial/main/receiver/data_relay.cpp) | receiver_config_write、receiver_send_uart_config、ble_receive_task、CCCD／凭据／端点事件 |
+| [接收端发送](../wireless_serial/main/receiver/receiver_send.cpp) | SEND_WAIT_MS、write_complete、receiver_ble_send_data |
+| [接收端发送头文件](../wireless_serial/main/receiver/receiver_send.h) | 100 ms 旧注释 |
+| [接收端 AP](../wireless_serial/main/receiver/wifi_ap.c) | wifi_credentials_valid、ap_event |
+| [接收端 CDC](../wireless_serial/main/receiver/receiver_usb.c) | on_line_coding_changed |
+| [共享等待队列](../wireless_serial/main/KeyWaitQueue.h) | push、pop、有效期、独占消费、clear |
