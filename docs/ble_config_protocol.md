@@ -338,5 +338,5 @@ sequenceDiagram
 | [接收端发送](../wireless_serial/main/receiver/receiver_send.cpp) | SEND_WAIT_MS、write_complete、receiver_ble_send_data |
 | [接收端发送头文件](../wireless_serial/main/receiver/receiver_send.h) | 100 ms 旧注释 |
 | [接收端 AP](../wireless_serial/main/receiver/wifi_ap.c) | wifi_credentials_valid、ap_event |
-| [接收端 CDC](../wireless_serial/main/receiver/receiver_usb.c) | on_line_coding_changed |
+| [接收端 CDC](../wireless_serial/main/usb_device.c) | on_line_coding_changed |
 | [共享等待队列](../wireless_serial/main/KeyWaitQueue.h) | push、pop、有效期、独占消费、clear |

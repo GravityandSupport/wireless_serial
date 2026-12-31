@@ -36,6 +36,13 @@ system_state_t *system_state_get(void)
     return &state;
 }
 
+uint8_t system_state_role(void)
+{
+    /* 角色由 role_detect_init 在任何消费者启动前写入一次，运行期间只读，
+     * 免锁读取；高频 USB 回调路径调用本函数避免互斥量开销。 */
+    return state.device_role;
+}
+
 esp_err_t system_state_init(void)
 {
     /* 初始化仅由 app_main 在启动消费者前调用；重复调用不重新分配资源。 */

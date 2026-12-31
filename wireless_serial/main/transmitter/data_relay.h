@@ -20,6 +20,9 @@ esp_err_t transmit_relay_init(void);
 /* 普通任务/NimBLE 回调可调用，禁止 ISR；容量 10，满或关闭时返回 false。
  * 成功仅表示事件编号入队；消费时读取全局状态快照，UART 配置事件暂留分支。 */
 bool transmit_relay_event_push(uint8_t event);
+/* USB HID 回调经顶层 usb_device.c 按角色调用；复制整份报告入 HID 队列，由 hid_receive_task 消费。
+ * 发送端 HID 仅承载 OTA 配置帧；空指针、零长度或队列满/关闭时返回 false。 */
+bool transmit_relay_hid_push(const uint8_t *data, size_t length);
 /* 普通任务及 BLE 回调可调用，更新远端 IPv4/主机序端口并投递 UDP 启动事件。
  * 重建由事件线程执行，不在调用者创建或等待线程；队列满返回 ESP_ERR_TIMEOUT。 */
 esp_err_t data_relay_udp_start(const char *target_ip, uint16_t port);

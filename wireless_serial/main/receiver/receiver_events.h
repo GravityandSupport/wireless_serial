@@ -11,7 +11,7 @@ extern "C" {
 
 
 /* 本机按键队列事件：NimBLE 断开回调→连接任务，值无效（填 0），只按键等待。
- * 这是独立等待队列的键，不能传给 data_relay_event_push。
+ * 这是独立等待队列的键，不能传给 receiver_relay_event_push。
  */
 #define RECEIVER_WAIT_EVENT_BLE_DISCONNECTED ((uint16_t)1U)
 

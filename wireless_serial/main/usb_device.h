@@ -7,6 +7,14 @@
 #include "freertos/FreeRTOS.h"
 #include "receiver_def.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 两端共用的 USB 设备模块（原 receiver/receiver_usb.c 上移至顶层，并并入
+ * 原 usb_bridge.cpp 的角色分发逻辑）：TinyUSB 驱动安装、CDC/HID 回调集中于此，
+ * 回调按 system_state_t.device_role 把数据及线路事件直接转交当前角色的中继接口。 */
+
 #define RECEIVER_HID_REPORT_SIZE 64 /* 固定 HID 报告字节数，无 Report ID；有效帧后的字节补零。 */
 #define RECEIVER_HID_HEADER_SIZE 6  /* 帧头 2 + 主功能码 2 + 子功能码 1 + 数据长度 1。 */
 #define RECEIVER_HID_MAX_DATA_SIZE (RECEIVER_HID_REPORT_SIZE - RECEIVER_HID_HEADER_SIZE) /* 单帧最多 58 字节数据。 */
@@ -67,14 +75,20 @@
  * 长度超过 58、非零长度配 NULL、USB 未就绪/端点忙或提交失败均返回 false。
  * 不等待、不重试、不分包；调用方按需重试。
  */
-bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
-                               uint8_t *data, uint8_t data_length);
+bool usb_device_send_hid(uint16_t function_code, uint8_t sub_function_code,
+                         uint8_t *data, uint8_t data_length);
 
 /* 逐包回复：status 为 00 接收成功、01 重发；只提交一次报告，端点忙时返回 false。 */
-bool receiver_usb_ota_pack_status_report(uint8_t status);
+bool usb_device_ota_pack_status_report(uint8_t status);
 
-/* Call once at boot. Native USB: GPIO19 D-, GPIO20 D+.
- * Creates the HID receive task before enabling USB. OUT reports are buffered
- * in six slots and processed in order; new reports are dropped when full.
- */
-esp_err_t receiver_usb_init(void);
+/* 开机调用一次；必须在 role_detect_init 之后、USB 生产者启用之前调用。
+ * 原生 USB：GPIO19 D-，GPIO20 D+。按系统状态中的角色初始化不同接口：
+ * 产品名/序列号字符串按角色区分（Receiver/Transmitter），便于 PC 侧枚举识别；
+ * 接口组合两端均为 CDC + HID —— CDC 在发送端承载 OTA 固件字节、在接收端承载业务数据，
+ * HID 两端均承载控制命令，任何一端都不能省略；
+ * CDC 线路事件回调仅接收端注册：发送端 UART 参数来自接收端 BLE 下发，DTR/RTS 无业务用途。 */
+esp_err_t usb_device_init(void);
+
+#ifdef __cplusplus
+}
+#endif

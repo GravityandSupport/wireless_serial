@@ -51,6 +51,10 @@
 
 ## 公共 CDC OTA（2048 字节逐块确认，覆盖旧逐包确认）
 
+- OTA 为两端共性功能：ota.cpp/.h 位于 wireless_serial/main/ 顶层；RECEIVER_HID_FUNC_OTA
+  分支抽为顶层 hid_ota_handler.cpp 的 hid_ota_handle(sub, data, length)，两端 hid_receive_task
+  收到 2010 主功能码时统一调用，内部完成 START/BLOCK_END/FINISH 处理、HID 回复及完成重启。
+  发送端也初始化 USB CDC/HID 仅用于 OTA 通道；hid_ota_handler 只依赖 ota.h/usb_device.h/system_state。
 - ota.cpp/.h 只保留 write_queue（当前容量 50）和写入 SafeThread；删除 cdc_queue、cdc_receive_task。
   CDC 回调调用 C 接口 ota_push，数据追加到一个静态 std::vector<uint8_t>，互斥保护，容量上限 2048；
   不按 USB 64 字节分包回复，超额标记整块无效，封口时统一拒收。
@@ -75,7 +79,7 @@
 
 ## 接收端中继 I/O 栈预算
 
-- 当前 data_relay_udp_init 在创建 UDP 接收、CDC 接收和 CDC 发送线程时，将各线程栈下限设为 6144 字节，
+- 当前 receiver_relay_udp_init 在创建 UDP 接收、CDC 接收和 CDC 发送线程时，将各线程栈下限设为 6144 字节，
   保留调用方已有更大栈、优先级及亲和性；创建后恢复调用方 pthread 配置，不改全局默认值。
 - 三个 ESP-IDF 原生任务名分别为 receiver_udp、receiver_cdc_rx、receiver_cdc_tx，
   与 SafeThread 逻辑名区分；配置中途失败先停止已启动线程，再关闭共用 socket。
@@ -141,15 +145,26 @@
   `0x2002/0x01` 用于 AP 启动成功，`0x2002/0x02` 用于 Wi-Fi 设备连接及 MAC 上报。
 - 扫描结果帧已更正为 `AA 55 20 01 02 N xx`，不再与扫描状态共用子功能码。
   当前固件上报的 addr 为地址类型 1 字节 + NimBLE 顺序 MAC 6 字节；其他地址编码勿擅自假设。
-- 用户最新要求 HID 发送接口放在 `receive/main/receiver_usb.c`：
-  `esp_err_t receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code, uint8_t *data, uint8_t data_length)`，
-  声明在对应头文件。`ESP_OK` 只表示已提交 USB 协议栈。
-- 主功能码和子功能码统一在 `receiver_usb.h` 中用宏定义，按“主功能码 + 其所属子功能码”
+- USB 发送接口已上移为顶层共享模块（2026-12-31，覆盖旧 receiver_usb.c 路径记录）：
+  `wireless_serial/main/usb_device.c/.h`，函数为
+  `bool usb_device_send_hid(uint16_t function_code, uint8_t sub_function_code, uint8_t *data, uint8_t data_length)`
+  及 `usb_device_ota_pack_status_report`；true 只表示已提交 USB 协议栈。
+  两端 main.c 均调用 `usb_device_init()`；它在 role_detect_init 之后读取 device_role：
+  产品名/序列号字符串按角色区分（Receiver/Transmitter），CDC 线路事件回调仅接收端注册
+  （发送端 UART 参数以 BLE 下发为准，DTR/RTS 无业务用途）；接口组合两端均为 CDC+HID，
+  发送端 CDC 仍承载 OTA 固件字节，任何一端都不能省略 CDC 或 HID。
+  `RECEIVER_HID_*` 协议宏保留原名，现集中在 usb_device.h（BLE 功能码仍在 receiver_def.h）。
+- 主功能码和子功能码统一在 `usb_device.h`/`receiver_def.h` 中用宏定义，按“主功能码 + 其所属子功能码”
   连续分组排列；收发代码使用这些宏。
-- USB HID 回调通过 data_relay_hid_push 复制报告入中继队列（当前容量 10，满时丢新报告）。
-  receiver_usb.c 不再维护环形 HID 缓冲或 hid_receive_task；data_relay.cpp 的现有 HID SafeThread
-  校验帧后按主功能码、子功能码嵌套 switch，集中处理 BLE、Wi-Fi 配置和 OTA。
-  data_relay_init 在 USB 初始化前启动消费者，Wi-Fi 分支持锁更新状态、解锁后投递 AP 重启事件，不在 HID 线程直接执行网络启停。
+- USB HID 回调在顶层 usb_device.c 内按角色分发（原 usb_bridge.cpp 已并入删除）：
+  接收端 receiver_relay_hid_push、发送端
+  transmit_relay_hid_push 复制报告入各自 HID 队列（当前容量 10，满时丢新报告）。
+  usb_device.c 不维护环形 HID 缓冲或 hid_receive_task，也不再直接调用角色中继之外的逻辑；
+  CDC 非 OTA 数据、DTR/RTS 快照、欢迎图案及串口参数事件同样在 usb_device.c 内按角色处理，
+  发送端 CDC 仅 OTA 用途，非 OTA 数据丢弃、忽略 PC 侧 line coding（UART 参数以 BLE 下发为准）。
+  两端 hid_receive_task 框架一致（校验 AA 55 帧头、功能码和有效数据长度后按主/子功能码分发）；
+  接收端处理 BLE、Wi-Fi 配置，OTA 分支两端统一调 hid_ota_handle；发送端仅 OTA case。
+  接收端 receiver_relay_init 与发送端 transmit_relay_init 均在 USB 初始化前启动 HID 消费线程。
 - PC 端 `host_pc/hid_sender.py` 为交互式 HID 工具，无周期测试发送。命令为
   `ble_scan`、`ble_connect <十六进制原始地址字节>`、`help`、`quit/exit`。
   收发复用 `build_report`、`send_hid`、`parse_report`，接收分支集中在

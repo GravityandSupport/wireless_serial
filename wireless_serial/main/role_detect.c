@@ -55,13 +55,12 @@ esp_err_t role_detect_init(void)
         return conf_err;
     }
 
-    /* 读取电平并按映射宏写入系统状态；锁内只写一个字段。 */
+    /* 读取电平并按映射宏写入角色；本函数在任何消费者启动前串行执行，
+     * 写入一次后运行期间不变，直接赋值即可，后续读取走 system_state_role() 免锁。 */
     const int level = gpio_get_level(ROLE_DETECT_GPIO);
     const uint8_t role = (level == ROLE_DETECT_TX_LEVEL) ? DEVICE_ROLE_TRANSMITTER
                                                          : DEVICE_ROLE_RECEIVER;
-    system_state_lock();
     system_state_get()->device_role = role;
-    system_state_unlock();
     ESP_LOGI(TAG, "Role GPIO=%d level=%d role=%s", (int)ROLE_DETECT_GPIO, level,
              role == DEVICE_ROLE_TRANSMITTER ? "transmitter" : "receiver");
 

@@ -14,14 +14,14 @@ HID_HEADER = b"\xaa\x55"
 HID_HEADER_SIZE = 6  # 帧头 2 + 大端主功能码 2 + 子功能码 1 + 数据长度 1。
 HID_MAX_DATA_SIZE = HID_REPORT_SIZE - HID_HEADER_SIZE
 
-# 主功能码：BLE 扫描、连接及结果上报，与 receiver_usb.h 保持一致。
+# 主功能码：BLE 扫描、连接及结果上报，与固件 usb_device.h 保持一致。
 HID_FUNC_BLE = 0x2001
 HID_SUB_BLE_SCAN = 0x01  # PC 请求扫描；设备回复单字节扫描状态。
 HID_SUB_BLE_DEVICE_FOUND = 0x02  # 设备向 PC 上报发现设备的 addr。
 HID_SUB_BLE_CONNECT = 0x02  # PC 下发待连接地址；按通讯方向与设备上报区分。
 HID_SUB_BLE_CONNECT_RESULT = 0x03  # 设备回复单字节连接状态，见 HID_CONNECT_*。
 
-# 连接状态与固件 receiver_usb.h 对齐，避免在解析分支中使用裸数值。
+# 连接状态与固件 usb_device.h 对齐，避免在解析分支中使用裸数值。
 HID_CONNECT_SUCCESS = 0x00  # 全部目标特征发现成功。
 HID_CONNECT_FAILED = 0x01  # 连接请求失败。
 HID_CONNECT_MISMATCH = 0x02  # 设备不匹配，将主动断开。

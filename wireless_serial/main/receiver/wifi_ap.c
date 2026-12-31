@@ -56,7 +56,7 @@ static void ap_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         const wifi_event_ap_staconnected_t *event = data;
         ESP_LOGI(TAG, "Station " MACSTR " joined, AID=%d", MAC2STR(event->mac), event->aid);
 
-        if (!data_relay_event_push(RECEIVER_EVENT_SEND_LOCAL_ENDPOINT)) {
+        if (!receiver_relay_event_push(RECEIVER_EVENT_SEND_LOCAL_ENDPOINT)) {
             ESP_LOGE(TAG, "Failed to enqueue local endpoint event");
         }
     } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {

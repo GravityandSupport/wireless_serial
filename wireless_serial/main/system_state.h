@@ -26,7 +26,8 @@ extern "C" {
  */
 typedef struct {
     /* 设备角色：DEVICE_ROLE_RECEIVER 或 DEVICE_ROLE_TRANSMITTER。
-     * 开机由角色 GPIO 电平写入；电平变化中断直接重启重新读取。读写持系统状态锁。 */
+     * 开机由 role_detect_init 在任何消费者启动前写入一次，运行期间绝对不变
+     * （电平变化中断直接重启重新读取）；运行期读取一律走 system_state_role() 免锁。 */
     uint8_t device_role;
 
     ble_addr_t await_ble_mac; // 准备连接到的蓝牙地址，事件组触发后会连接到这上地址的蓝牙
@@ -94,6 +95,11 @@ void system_state_clear_ble_handles_locked(void);
  * 解锁后不得继续通过该指针访问字段；需要保留数据时应在锁内复制。
  */
 system_state_t *system_state_get(void);
+
+/* 免锁读取设备角色：角色仅在 role_detect_init 期间写入一次，运行期间不变，
+ * 任意上下文（含 TinyUSB 回调等高频路径）均可直接调用，不消耗互斥量开销。
+ * 必须在 role_detect_init 之后调用才能读到真实角色；之前返回默认接收端。 */
+uint8_t system_state_role(void);
 
 /* 仅供任务上下文使用，使用前必须成功调用 system_state_init()。
  * 上锁会一直等待到取得锁；必须由同一任务配对解锁，不支持递归上锁。

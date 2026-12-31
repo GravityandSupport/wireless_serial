@@ -14,7 +14,7 @@
 
 #include "ThreadSafeBoundedQueue.h"
 #include "safe_thread.h"
-#include "ota.h"
+#include "hid_ota_handler.h"
 
 #include "tinyusb.h"
 #include "tusb_cdc_acm.h"
@@ -28,10 +28,7 @@
 #include "receiver_send.h"
 #include "wifi_ap.h"
 #include "esp_wifi.h"
-
-extern "C" {
-#include "receiver_usb.h"
-}
+#include "usb_device.h"
 
 // 这个尽量大一点，因为cdc一次只有64个字节，大数据到来时队列上限低容易丢数据
 constexpr size_t CDC_DATA_QUEUE_CAPACITY = 100; 
@@ -158,7 +155,7 @@ extern "C" bool receiver_send_uart_config(void)
     return receiver_config_write(BLE_CONFIG_FUNC_UART, payload, sizeof(payload));
 }
 
-extern "C" bool data_relay_ble_push(const struct os_mbuf *om)
+extern "C" bool receiver_relay_ble_push(const struct os_mbuf *om)
 {
     if (om == nullptr) {
         return false;
@@ -226,11 +223,11 @@ static void ble_receive_task(void)
             system_state_unlock();
             // 先发布端口再解锁投递；网络初始化由事件线程执行，不持状态锁等待。
             if (relay_mode == RELAY_MODE_UDP) {
-                if (!data_relay_event_push(RECEIVER_EVENT_START_UDP)) {
+                if (!receiver_relay_event_push(RECEIVER_EVENT_START_UDP)) {
                     ESP_LOGW("data_relay", "Failed to enqueue start UDP event");
                 }
             } else { // 默认 RELAY_MODE_TCP；非法值已在开机加载时回落 TCP
-                if (!data_relay_event_push(RECEIVER_EVENT_START_TCP)) {
+                if (!receiver_relay_event_push(RECEIVER_EVENT_START_TCP)) {
                     ESP_LOGW("data_relay", "Failed to enqueue start TCP event");
                 }
             }
@@ -255,7 +252,7 @@ static void handle_start_ble_receive(void)
 
 // =====================================================================================
 
-extern "C" bool data_relay_hid_push(const uint8_t *data, size_t length)
+extern "C" bool receiver_relay_hid_push(const uint8_t *data, size_t length)
 {
     if (data == nullptr || length == 0) {
         return false;
@@ -292,7 +289,7 @@ static void hid_receive_task(void)
             switch (sub_function_code) { 
             case RECEIVER_HID_SUB_BLE_SCAN: { // 蓝牙扫描
                 // 实际扫描及结果上报由现有事件处理函数执行，不在 HID 线程中等待。
-                if (!data_relay_event_push(RECEIVER_EVENT_SCAN_BLE)) {
+                if (!receiver_relay_event_push(RECEIVER_EVENT_SCAN_BLE)) {
                     ESP_LOGW("data_relay", "Scan event enqueue failed");
                 }
                 break;
@@ -307,7 +304,7 @@ static void hid_receive_task(void)
                 system_state_unlock();
 
                 // 先完整保存地址再解锁投递；处理时读取最新待连接地址。
-                if (!data_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
+                if (!receiver_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
                     ESP_LOGW("data_relay", "Connection event enqueue failed");
                 }
                 break;
@@ -332,7 +329,7 @@ static void hid_receive_task(void)
                 // 写 Flash 不持状态锁；重复设置仍可重试上次失败的持久化。
                 ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(use_custom_wifi_credentials, &use_custom_credentials, sizeof(use_custom_credentials)));
                 // 重复设置同一模式不重启；比较和更新在同一锁内完成，事件仍在解锁后投递。
-                if (mode_changed && !data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+                if (mode_changed && !receiver_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
                     ESP_LOGW("data_relay", "AP mode updated, but restart event queue full");
                 }
                 break;
@@ -350,7 +347,7 @@ static void hid_receive_task(void)
                 std::memcpy(state->ssid, ssid, sizeof(ssid));
                 system_state_unlock();
                 ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(ssid, ssid, sizeof(ssid)));
-                if (!data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+                if (!receiver_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
                     ESP_LOGW("data_relay", "SSID updated, but AP restart event queue full");
                 }
                 break;
@@ -370,7 +367,7 @@ static void hid_receive_task(void)
                 const bool restart_ap = state->use_custom_wifi_credentials;
                 system_state_unlock();
                 ESP_ERROR_CHECK_WITHOUT_ABORT(NVS_CONFIG_WRITE(pass, pass, sizeof(pass)));
-                if (restart_ap && !data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+                if (restart_ap && !receiver_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
                     ESP_LOGW("data_relay", "Password updated, but AP restart event queue full");
                 }
                 break;
@@ -381,48 +378,8 @@ static void hid_receive_task(void)
             }
             break;
         case RECEIVER_HID_FUNC_OTA:
-            switch (sub_function_code) {
-            case RECEIVER_HID_SUB_OTA_START: {
-                const esp_err_t result = data_length == 0 ? ota_start() : ESP_ERR_INVALID_ARG;
-                if (result == ESP_OK) {
-                    system_state_lock();
-                    system_state_get()->ota_in_progress = true;
-                    system_state_unlock();
-                }
-                receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA,
-                    result == ESP_OK ? RECEIVER_HID_SUB_OTA_START : RECEIVER_HID_SUB_OTA_FAILED,
-                    nullptr, 0);
-                break;
-            }
-            case RECEIVER_HID_SUB_OTA_BLOCK_END: {
-                if (data_length != 2 || !ota_is_active()) {
-                    receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_FAILED, nullptr, 0);
-                    break;
-                }
-                // 同一块的尾包也按实际长度封口；只有完整入写队列才回复 00，否则清空后重发整块。
-                const uint16_t block_length = (static_cast<uint16_t>(payload[0]) << 8) | payload[1];
-                receiver_usb_ota_pack_status_report(ota_commit_block(block_length) ? RECEIVER_HID_OTA_RECEIVED : RECEIVER_HID_OTA_RETRY);
-                break;
-            }
-            case RECEIVER_HID_SUB_OTA_FINISH: {
-                esp_err_t result = ESP_ERR_INVALID_ARG;
-                if (data_length == 4) {
-                    // 固件总长度为四字节大端，不依赖 CPU 字节序或数据对齐。
-                    const uint32_t image_size = (static_cast<uint32_t>(payload[0]) << 24) |
-                        (static_cast<uint32_t>(payload[1]) << 16) |
-                        (static_cast<uint32_t>(payload[2]) << 8) | payload[3];
-                    result = ota_finish(image_size);
-                }
-                receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, result == ESP_OK ? RECEIVER_HID_SUB_OTA_COMPLETE : RECEIVER_HID_SUB_OTA_FAILED, nullptr, 0);
-                SafeThread::sDelay(3);
-                if (result == ESP_OK){
-                    esp_restart(); // 重启设备
-                }
-                break;
-            }
-            default:
-                break;
-            }
+            // OTA 是两端共性功能；帧已通过校验，交给顶层公共处理函数统一回复。
+            hid_ota_handle(sub_function_code, payload, data_length);
             break;
         default:
             break;
@@ -432,7 +389,7 @@ static void hid_receive_task(void)
 
 // =====================================================================================
 
-extern "C" bool data_relay_cdc_push(uint8_t *data, size_t length)
+extern "C" bool receiver_relay_cdc_push(uint8_t *data, size_t length)
 {
     if (data == nullptr || length == 0) {
         return false;
@@ -548,7 +505,7 @@ static void udp_receive_task(int sockfd)
         }
 
         // 队列复制整包数据；满时丢新包，不覆盖旧数据，也不等待消费者腾出空间。
-        data_relay_udp_push(udp_receive_buffer, static_cast<size_t>(received));
+        receiver_relay_udp_push(udp_receive_buffer, static_cast<size_t>(received));
     }
 }
 
@@ -595,7 +552,7 @@ static void tcp_receive_task(int listen_fd)
             const ssize_t received = recv(client_fd, tcp_receive_buffer, sizeof(tcp_receive_buffer), 0);
             if (received > 0) {
                 // 与 UDP 一致：整包复制入队，满时丢新包，不覆盖旧数据。
-                data_relay_tcp_push(tcp_receive_buffer, static_cast<size_t>(received));
+                receiver_relay_tcp_push(tcp_receive_buffer, static_cast<size_t>(received));
             } else if (received == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 // 对端关闭或连接出错：回收客户端句柄，回到等待连入状态。
                 std::lock_guard<std::mutex> lk(tcp_client_mutex);
@@ -636,7 +593,7 @@ static void tcp_receive_task(int listen_fd)
 
 // 普通任务调用，由调用方串行发送；attempt_count 为本次最多尝试次数，0 表示不尝试。
 // queued 必须有效，返回本次实际入队字节数；false 也可能已经部分入队，不可重发这部分。
-extern "C" bool data_relay_usb_cdc_send(const uint8_t *data, size_t length,
+extern "C" bool receiver_relay_usb_cdc_send(const uint8_t *data, size_t length,
                                         uint32_t attempt_count, size_t *queued)
 {
     if (queued == nullptr) {
@@ -670,7 +627,7 @@ extern "C" bool data_relay_usb_cdc_send(const uint8_t *data, size_t length,
     return false;
 }
 
-extern "C" bool data_relay_udp_push(const uint8_t *data, size_t length)
+extern "C" bool receiver_relay_udp_push(const uint8_t *data, size_t length)
 {
     if (data == nullptr || length == 0) {
         return false;
@@ -679,7 +636,7 @@ extern "C" bool data_relay_udp_push(const uint8_t *data, size_t length)
     return udp_data_queue.push(std::vector<uint8_t>(data, data + length));
 }
 
-extern "C" bool data_relay_tcp_push(const uint8_t *data, size_t length)
+extern "C" bool receiver_relay_tcp_push(const uint8_t *data, size_t length)
 {
     if (data == nullptr || length == 0) {
         return false;
@@ -700,7 +657,7 @@ static void network_to_cdc_loop(ThreadSafeBoundedQueue<std::vector<uint8_t>> &qu
 
         size_t queued = 0;
         // 每次只发送尚未入队的后缀；全部入队后以零长度继续 flush。
-        const bool sent = data_relay_usb_cdc_send(data.data(), data.size(), 3, &queued);
+        const bool sent = receiver_relay_usb_cdc_send(data.data(), data.size(), 3, &queued);
         if (sent && queued == data.size()) {
             
         }else{ // 发送失败
@@ -793,7 +750,7 @@ static void handle_start_udp(void)
     ESP_LOGI("data_relay", "Start UDP; local_port=%u remote=%s:%u",
              (unsigned)local_port, remote_ip, (unsigned)remote_port);
     /* 状态中没有本地 IP，监听所有网卡；初始化会等待旧线程退出，不能持有状态锁调用。 */
-    if (!data_relay_udp_init("0.0.0.0", local_port, remote_ip, remote_port)) {
+    if (!receiver_relay_udp_init("0.0.0.0", local_port, remote_ip, remote_port)) {
         ESP_LOGE("data_relay", "Failed to initialize data relay; local_port=%u remote=%s:%u", (unsigned)local_port, remote_ip, (unsigned)remote_port);
     }
 }
@@ -804,7 +761,7 @@ static void handle_start_tcp(void)
     ESP_LOGI("data_relay", "Start TCP server; local_port=%u", (unsigned)local_port);
     /* 与 UDP 复用已上报的本地端口（TCP/UDP 端口空间独立），监听所有网卡；
      * 初始化会等待旧线程退出，不能持有状态锁调用。 */
-    if (!data_relay_tcp_init("0.0.0.0", local_port)) {
+    if (!receiver_relay_tcp_init("0.0.0.0", local_port)) {
         ESP_LOGE("data_relay", "Failed to initialize TCP relay; local_port=%u", (unsigned)local_port);
     }
 }
@@ -820,7 +777,7 @@ static void handle_connect_ble(void)
     if (rc != 0) {
         ESP_LOGW("data_relay", "BLE connection request failed; rc=%d", rc);
         uint8_t status = RECEIVER_HID_CONNECT_FAILED; /* 连接请求失败，使用连接状态宏。 */
-        receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
+        usb_device_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
     }
 }
 
@@ -848,14 +805,14 @@ static void handle_write_cccd(void)
 
     if (sent) {
         // 订阅写入确认成功后，再由事件线程启动 BLE 接收处理。
-        if (!data_relay_event_push(RECEIVER_EVENT_START_BLE_RECEIVE)) {
+        if (!receiver_relay_event_push(RECEIVER_EVENT_START_BLE_RECEIVE)) {
             ESP_LOGW("data_relay", "Failed to enqueue BLE receive start event");
         }
         // USB 参数可能早于 BLE 连接到达；每次订阅就绪后重发最新快照，断连不清除串口参数。
-        if (!data_relay_event_push(RECEIVER_EVENT_SEND_UART_CONFIG)) {
+        if (!receiver_relay_event_push(RECEIVER_EVENT_SEND_UART_CONFIG)) {
             ESP_LOGW("data_relay", "Failed to enqueue UART configuration event");
         }
-        if (!data_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
+        if (!receiver_relay_event_push(RECEIVER_EVENT_WIFI_AP)) {
             ESP_LOGW("data_relay", "Failed to enqueue AP start event");
         }
         send_connection_status(RECEIVER_HID_CONNECT_SUCCESS);
@@ -895,7 +852,7 @@ static void handle_start_ap(void)
     }
     if (rc == ESP_OK) {
         // 通过中继队列读取并下发驱动实际配置，不再使用原事件组的凭据事件位。
-        if (!data_relay_event_push(RECEIVER_EVENT_SEND_WIFI_CREDENTIALS)) {
+        if (!receiver_relay_event_push(RECEIVER_EVENT_SEND_WIFI_CREDENTIALS)) {
             ESP_LOGW("data_relay", "Failed to enqueue Wi-Fi credentials event");
         }
     } else {
@@ -946,7 +903,7 @@ static void handle_send_wifi_credentials(void)
     }
 }
 
-extern "C" bool data_relay_event_push(uint8_t event)
+extern "C" bool receiver_relay_event_push(uint8_t event)
 {
     return event_queue.push(event);
 }
@@ -1073,7 +1030,7 @@ static int tcp_init(struct in_addr listen_ip, uint16_t listen_port)
     return listen_fd;
 }
 
-extern "C" bool data_relay_tcp_init(const char *listen_ip, uint16_t listen_port)
+extern "C" bool receiver_relay_tcp_init(const char *listen_ip, uint16_t listen_port)
 {
     static int listen_fd = -1;
 
@@ -1120,7 +1077,7 @@ extern "C" bool data_relay_tcp_init(const char *listen_ip, uint16_t listen_port)
     return true;
 }
 
-extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_port,
+extern "C" bool receiver_relay_udp_init(const char *receive_ip, uint16_t receive_port,
                                     const char *send_ip, uint16_t send_port)
 {
     static int sockfd = -1;
@@ -1163,7 +1120,7 @@ extern "C" bool data_relay_udp_init(const char *receive_ip, uint16_t receive_por
     return true;
 }
 
-extern "C" void data_relay_init(void)
+extern "C" void receiver_relay_init(void)
 {
     // 先等待旧线程退出，再替换回调并启动；保留已有队列内容。
     hid_receive_thread.stop(true);

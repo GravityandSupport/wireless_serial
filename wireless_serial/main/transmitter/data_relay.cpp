@@ -18,6 +18,8 @@
 #include "ble_config.h"
 #include "ThreadSafeBoundedQueue.h"
 #include "safe_thread.h"
+#include "hid_ota_handler.h"
+#include "usb_device.h"
 
 static const char *TAG = "data_relay";
 using DataQueue = ThreadSafeBoundedQueue<std::vector<uint8_t>>;
@@ -31,6 +33,13 @@ static DataQueue tcp_data_queue(100, DataQueue::FullPolicy::Drop);
 // 事件队列只保存单字节事件编号，与转发数据包队列区分；满时丢新事件，不覆盖待处理事件。
 static ThreadSafeBoundedQueue<uint8_t> event_queue(10, ThreadSafeBoundedQueue<uint8_t>::FullPolicy::Drop);
 
+// HID 队列与接收端一致保留 10 条报告，每条最多 64 字节；满时丢弃新数据。
+// 发送端 HID 仅承载 OTA 配置帧，帧率低、数据量小，该容量足够。
+constexpr size_t HID_DATA_QUEUE_CAPACITY = 10;
+static ThreadSafeBoundedQueue<std::vector<uint8_t>> hid_data_queue(
+    HID_DATA_QUEUE_CAPACITY,
+    ThreadSafeBoundedQueue<std::vector<uint8_t>>::FullPolicy::Drop);
+
 static SafeThread event_thread;
 static SafeThread uart_receive_thread;
 static SafeThread udp_receive_thread;
@@ -38,6 +47,7 @@ static SafeThread uart_send_thread;
 static SafeThread tcp_receive_thread;   // TCP 客户端连接与接收
 static SafeThread uart_tcp_send_thread; // UART→TCP 发送
 static SafeThread tcp_uart_send_thread; // TCP→UART 发送
+static SafeThread hid_receive_thread;   // HID 报告消费，仅处理 OTA 配置帧
 
 // TCP 客户端仅维护一条到接收端服务端的连接；由 tcp_client_task 建立/关闭，
 // 发送线程持同一把锁读取并发送，避免 socket 关闭后被复用导致向新连接误写旧数据。
@@ -307,6 +317,56 @@ extern "C" bool transmit_relay_event_push(uint8_t event)
     return event_queue.push(event);
 }
 
+// =======================================================================================
+
+// USB HID 回调经顶层 usb_device.c 按角色转发到本函数；复制整份报告入队，不保留回调缓冲区指针。
+extern "C" bool transmit_relay_hid_push(const uint8_t *data, size_t length)
+{
+    if (data == nullptr || length == 0) {
+        return false;
+    }
+    return hid_data_queue.push(std::vector<uint8_t>(data, data + length));
+}
+
+// HID 消费线程框架照接收端 hid_receive_task 编写：同一套帧校验与功能码解析，
+// 仅业务分支缩减为 OTA——发送端 HID/CDC 只用于固件升级配置通道。
+static void hid_receive_task(void)
+{
+    std::vector<uint8_t> data;
+    while (hid_receive_thread.isRunning()) {
+        data.clear();
+        // 有限等待，确保停止或暂停线程时能及时返回状态循环。
+        if (!hid_data_queue.timed_pop(data, 20)) {
+            continue;
+        }
+
+        // 先检查固定帧头再访问字段；报告尾部允许补零，长度只计算有效数据内容。
+        if (data.size() < RECEIVER_HID_HEADER_SIZE || data[0] != 0xAA || data[1] != 0x55) {
+            continue;
+        }
+        const uint16_t function_code = (static_cast<uint16_t>(data[2]) << 8) | data[3];
+        const uint8_t sub_function_code = data[4];
+        const uint8_t data_length = data[5];
+        if (data_length > RECEIVER_HID_MAX_DATA_SIZE ||
+            data_length > data.size() - RECEIVER_HID_HEADER_SIZE) {
+            continue;
+        }
+        const uint8_t *payload = data.data() + RECEIVER_HID_HEADER_SIZE;
+
+        switch (function_code) {
+        case RECEIVER_HID_FUNC_OTA:
+            // OTA 帧统一交给顶层公共处理函数，内部完成校验、回复及完成重启。
+            hid_ota_handle(sub_function_code, payload, data_length);
+            break;
+        default:
+            // 发送端未定义其余 HID 功能码；不回复也不改变状态。
+            break;
+        }
+    }
+}
+
+// =======================================================================================
+
 static void handle_start_sta(void)
 {
     char ssid[TRANSMIT_WIFI_SSID_MAX_LEN + 1];
@@ -513,6 +573,14 @@ extern "C" bool transmit_relay_tcp_init(const char *remote_ip, uint16_t remote_p
 
 extern "C" esp_err_t transmit_relay_init(void)
 {
+    // 先等待旧线程退出，再替换回调并启动；保留已有队列内容。
+    hid_receive_thread.stop(true);
+    event_thread.stop(true);
+
+    // HID 消费线程必须在 usb_device_init 启用 USB 前就绪，确保首条 OTA 命令可被处理。
+    hid_receive_thread.set_callback(hid_receive_task);
+    hid_receive_thread.start("hid_receive");
+
     event_thread.set_callback(event_task);
     uart_send_thread.set_callback(uart_send_task);
     event_thread.start("transmit_event", true, 5120);

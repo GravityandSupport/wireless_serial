@@ -14,7 +14,7 @@
 #include "receiver_def.h"
 #include "nvs_config.h"
 extern "C" {
-#include "receiver_usb.h"
+#include "usb_device.h"
 }
 
 static const char *TAG = "receiver_scan";
@@ -81,7 +81,7 @@ static void inspect_advertisement(const struct ble_gap_disc_desc *disc)
     uint8_t address[1 + sizeof(disc->addr.val)];
     address[0] = disc->addr.type;
     memcpy(address + 1, disc->addr.val, sizeof(disc->addr.val));
-    receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE,
+    usb_device_send_hid(RECEIVER_HID_FUNC_BLE,
                                             RECEIVER_HID_SUB_BLE_DEVICE_FOUND,
                                             address, sizeof(address));
 }
@@ -103,7 +103,7 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "Scan completed; reason=%d senders=%u",
                  event->disc_complete.reason, (unsigned)devices.size());
         uint8_t status = RECEIVER_HID_SCAN_COMPLETED;
-        receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+        usb_device_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
 
         system_state_lock();
         const bool disconnected = system_state_get()->ble_conn_handle == BLE_HS_CONN_HANDLE_NONE;
@@ -131,7 +131,7 @@ static int scan_gap_event(struct ble_gap_event *event, void *arg)
         system_state_lock();
         system_state_get()->await_ble_mac = address;
         system_state_unlock();
-        if (!data_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
+        if (!receiver_relay_event_push(RECEIVER_EVENT_CONNECT_BLE)) {
             ESP_LOGW(TAG, "Auto connection event enqueue failed");
         }
         break;
@@ -184,7 +184,7 @@ static void scan_task(void)
 
         const int rc = ble_scan_once(2500);
         uint8_t status = rc == 0 ? RECEIVER_HID_SCAN_STARTED : RECEIVER_HID_SCAN_FAILED;
-        receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+        usb_device_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
         {
             std::lock_guard<std::mutex> request_lock(scan_mutex);
             scan_requested = false; // 如果在扫描期间手动申请扫描，忽略此次申请

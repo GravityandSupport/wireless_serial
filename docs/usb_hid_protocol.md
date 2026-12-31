@@ -76,7 +76,8 @@ Python 保留旧 2010/03 五字节会话状态解析，但旧版逐包上传工�
 
 ### 当前实现边界
 
-- ota.cpp 中仅保留 write_queue（当前容量 50）及写入 SafeThread；不再有 cdc_queue 或 cdc_receive_task。
+- ota.cpp/.h 位于 wireless_serial/main/ 顶层（两端共性功能）；仅保留 write_queue（当前容量 50）
+  及写入 SafeThread，不再有 cdc_queue 或 cdc_receive_task。
   ota_is_active() 直接查询写入线程，未引入独立 active 标志或接收线程。
 - ota_start() 同步准备非运行 OTA 分区，等待旧线程回收并清空接收 vector，复用静态写队列；
   HID 开始分支准备成功后持系统锁设置 ota_in_progress=true，再回复 READY。
@@ -157,7 +158,7 @@ stop 超时后再 start 保留数据。测试不模拟实际 RTOS 调度或 USB/
 - 本地端口在首次 AP 启动前生成四位数 `1000..9999`；`handle_send_local_endpoint`
   按需生成并复用该值，不在每次下发时改动端口，UDP 模块保持原样。
 
-当前接收端中继 I/O 线程由 data_relay_udp_init 单独配置栈预算：UDP 接收、CDC 接收、
+当前接收端中继 I/O 线程由 receiver_relay_udp_init 单独配置栈预算：UDP 接收、CDC 接收、
 CDC 发送各至少 6144 字节，原生任务名分别为 receiver_udp、receiver_cdc_rx、receiver_cdc_tx。
 保留调用方更大的预算，创建后恢复调用方配置，不修改全局 pthread 默认值。UDP 1024 字节接收区
 在线程内一次性分配到堆，不长期占用栈；配置失败会停止本轮线程后关闭 socket。
@@ -166,7 +167,7 @@ CDC 发送各至少 6144 字节，原生任务名分别为 receiver_udp、receiv
 ## 接收端本机事件分发
 
 - BLE 扫描、指定地址连接、UDP 启动和本地端点下发统一调用
-  data_relay_event_push 入队，由 data_relay.cpp 的事件线程串行处理；
+  receiver_relay_event_push 入队，由 data_relay.cpp 的事件线程串行处理；
   事件编号集中定义在 receiver_def.h，不是位掩码，不能按位或组合投递。
   队列满时返回 false，由调用方记录失败；入队成功不表示业务执行成功。
 - 本地端点下发直接调用 receiver_ble_send_data：先写 IPv4 文本，确认成功后再写
@@ -180,7 +181,7 @@ CDC 发送各至少 6144 字节，原生任务名分别为 receiver_udp、receiv
 
 ### BLE 接收队列
 
-- BLE 通知/指示通过 data_relay_ble_push 复制入队；
+- BLE 通知/指示通过 receiver_relay_ble_push 复制入队；
   队列容量为 10，元素类型为 std::vector<uint8_t>，仅保存完整 ATT 数据，
   不附加连接句柄，单条最多 BLE_CONFIG_FRAME_MAX（260）字节。
   支持链式 mbuf，回调返回后不保留协议栈指针；空数据、超长、复制失败或队列满时返回 false。
@@ -198,12 +199,15 @@ CDC 发送各至少 6144 字节，原生任务名分别为 receiver_udp、receiv
 
 ## 固件发送接口
 
-发送接口声明位于 `receive/main/receiver_usb.h`，实现位于 `receive/main/receiver_usb.c`。
-BLE 主功能码及其子功能码集中定义在 `receive/main/receiver_def.h`，由 `receiver_usb.h`
-包含以兼容现有引用；其他功能码暂保留原定义位置：
+发送接口声明位于 `wireless_serial/main/usb_device.h`，实现位于 `wireless_serial/main/usb_device.c`
+（原 `receiver/receiver_usb.c` 上移为两端共用模块，原 usb_bridge.cpp 的角色分发逻辑
+已并入其中）；`usb_device_init` 按开机角色选择产品名/序列号字符串及 CDC 线路事件回调，
+回调内按角色分发数据去向。BLE 主功能码及其子功能码集中定义在
+`wireless_serial/main/receiver/receiver_def.h`，
+由 `usb_device.h` 包含以兼容现有引用；其他功能码暂保留原定义位置：
 
 ```c
-bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
+bool usb_device_send_hid(uint16_t function_code, uint8_t sub_function_code,
                                uint8_t *data, uint8_t data_length);
 ```
 
@@ -222,13 +226,13 @@ bool receiver_usb_send_hid(uint16_t function_code, uint8_t sub_function_code,
 
 ```c
 uint8_t status = 0x00;
-bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
+bool sent = usb_device_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_SCAN, &status, 1);
 ```
 
 AP 启动成功的无数据上报：
 
 ```c
-bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_WIFI, RECEIVER_HID_SUB_WIFI_AP_STARTED, NULL, 0);
+bool sent = usb_device_send_hid(RECEIVER_HID_FUNC_WIFI, RECEIVER_HID_SUB_WIFI_AP_STARTED, NULL, 0);
 ```
 
 功能码宏按主功能及所属子功能分组定义：
@@ -248,13 +252,17 @@ bool sent = receiver_usb_send_hid(RECEIVER_HID_FUNC_WIFI, RECEIVER_HID_SUB_WIFI_
 ## 固件接收处理
 
 USB 模块不再创建 hid_receive_task 或环形接收缓冲。tud_hid_set_report_cb 校验接口、
-报告类型及 1..64 字节长度后，调用 data_relay_hid_push 复制入中继队列。
-当前 HID 队列容量为 10，满时丢新报告，不覆盖旧报告。main 先调用 data_relay_init，
-启动中继 HID 消费线程后再安装 USB 驱动，首条报告即可入队。
+报告类型及 1..64 字节长度后，按设备角色分发：接收端调用
+receiver_relay_hid_push、发送端调用 transmit_relay_hid_push，各自复制入本角色 HID 队列。
+当前 HID 队列容量为 10，满时丢新报告，不覆盖旧报告。两端角色均在安装 USB 驱动前启动
+本角色的 HID 消费线程（接收端 receiver_relay_init、发送端 transmit_relay_init），首条报告即可入队。
 
-data_relay.cpp 的 hid_receive_task 以有限等待取包，校验 AA 55 帧头、功能码和有效数据长度，
-允许报告尾部补零，再按主功能码和子功能码嵌套 switch。BLE、Wi-Fi 配置及 OTA 分支均集中在
-同一接收任务中。Wi-Fi 分支持锁更新状态并解锁后投递 AP 重启事件，不在 HID 线程启停网络。
+两端 hid_receive_task 框架一致：以有限等待取包，校验 AA 55 帧头、功能码和有效数据长度，
+允许报告尾部补零，再按主功能码分发。接收端集中处理 BLE、Wi-Fi 配置及 OTA（Wi-Fi 分支持锁
+更新状态并解锁后投递 AP 重启事件，不在 HID 线程启停网络）；发送端仅处理 OTA。
+RECEIVER_HID_FUNC_OTA 分支两端统一调用顶层 hid_ota_handler.cpp 的 hid_ota_handle，
+子功能码处理与 HID 回复都封装在该公共函数内。发送端 USB CDC/HID 仅用于 OTA 通道，
+非 OTA CDC 数据在 usb_device.c 中按角色丢弃，PC 侧 line coding 变化不影响 BLE 下发的 UART 参数。
 
 `0x2001/0x01` 扫描命令经事件唤醒独立的 SafeThread 扫描线程，手动唤醒不检查连接句柄。
 扫描线程每次等待 30 秒，超时后仅在连接句柄为 `BLE_HS_CONN_HANDLE_NONE` 时自动扫描；
@@ -427,7 +435,7 @@ stop/start 仅关闭/重建底层 socket，保留 KCP 状态、应用队列和�
 - 发送端 main.c 只按顺序初始化 NVS、全局状态、STA 驱动、中继、UART、BLE；STA 初始化不连接 AP。
   广播、GAP 回调、配对配置及 NimBLE 主机任务集中到 transmit_connect.c/.h，保留现有断连重启策略。
 - data_relay.cpp/.h 替代 udp_sender.c/.h，统一通过 data_relay_uart_push()、
-  data_relay_udp_push() 复制入队，data_relay_udp_start() 更新目标，
+  receiver_relay_udp_push() 复制入队，data_relay_udp_start() 更新目标，
   data_relay_local_port() 提供实际绑定端口；GATT 回调不创建或等待转发线程。
 - UART→UDP 与 UDP→UART 各用容量 10 的静态 ThreadSafeBoundedQueue，每条分别最多 64/1024 字节，
   满时丢新数据；独立 SafeThread 保留在途包重试。UDP 只接收指定对端，超长报文整包丢弃。

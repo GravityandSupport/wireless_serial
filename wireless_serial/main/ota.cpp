@@ -7,10 +7,7 @@
 #include "safe_thread.h"
 #include "esp_ota_ops.h"
 #include "system_state.h"
-
-extern "C" {
-#include "receiver_usb.h"
-}
+#include "usb_device.h"
 
 namespace {
 using Packet = std::vector<uint8_t>;
@@ -39,7 +36,7 @@ void interrupt_ota()
     set_ota_state(false);
     write_queue.close();
     write_thread.stop(false);
-    receiver_usb_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_FAILED, nullptr, 0);
+    usb_device_send_hid(RECEIVER_HID_FUNC_OTA, RECEIVER_HID_SUB_OTA_FAILED, nullptr, 0);
     // 写入线程退出时释放句柄，不能在另一线程仍调用 esp_ota_write 时提前 abort。
 }
 

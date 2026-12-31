@@ -7,7 +7,7 @@
 #include "nimble/nimble_port.h"
 #include "host/ble_hs.h"
 #include "receiver_events.h"
-#include "receiver_usb.h"
+#include "usb_device.h"
 #include "host/ble_att.h"
 #include "receiver_def.h"
 #include "data_relay.h"
@@ -39,7 +39,7 @@ static const ble_uuid128_t characteristic_uuids[] = {
 /* 复用连接状态上报，调用前必须释放系统状态锁；提交失败只记录日志。 */
 void send_connection_status(uint8_t status)
 {
-    receiver_usb_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
+    usb_device_send_hid(RECEIVER_HID_FUNC_BLE, RECEIVER_HID_SUB_BLE_CONNECT_RESULT, &status, 1);
 }
 
 /*
@@ -71,7 +71,7 @@ static int config_descriptor_found(uint16_t handle, const struct ble_gatt_error 
         }
     } else {
         /* 主机回调只投递事件；阻塞等待写入确认必须交给独立事件线程，避免阻塞回调。 */
-        if (!data_relay_event_push(RECEIVER_EVENT_WRITE_CCCD)) {
+        if (!receiver_relay_event_push(RECEIVER_EVENT_WRITE_CCCD)) {
             ESP_LOGW(TAG, "CCCD write event enqueue failed");
             send_connection_status(RECEIVER_HID_CONNECT_FAILED);
             int terminate_rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
@@ -195,7 +195,7 @@ static int connection_gap_event(struct ble_gap_event *event, void *arg)
 {
     if (event->type == BLE_GAP_EVENT_NOTIFY_RX) { //收到对端 GATT Server（Peripheral） 发来的 Notification（通知）或 Indication（指示） 时触发
         /* 在回调返回前复制完整 mbuf；队列满或复制失败时丢弃本条，不阻塞主机任务。 */
-        if (!data_relay_ble_push(event->notify_rx.om)) {
+        if (!receiver_relay_ble_push(event->notify_rx.om)) {
             ESP_LOGW(TAG, "BLE receive enqueue failed; connection=%u", (unsigned)event->notify_rx.conn_handle);
         }
         return 0;

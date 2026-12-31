@@ -30,7 +30,7 @@
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "services/gap/ble_svc_gap.h"
-#include "receiver_usb.h"
+#include "usb_device.h"
 #include "receiver/data_relay.h"
 #include "receiver_connect.h"
 #include "receiver_events.h"
@@ -80,9 +80,9 @@ static void host_task(void *param)
 static void app_init_receiver(void)
 {
     /* 提前启动中继 HID 消费线程，确保 USB 启用后的首条命令能被处理。 */
-    data_relay_init();
+    receiver_relay_init();
     /* HID 任务会访问系统状态及中继队列，必须在二者初始化成功后启用 USB。 */
-    ESP_ERROR_CHECK(receiver_usb_init());
+    ESP_ERROR_CHECK(usb_device_init());
     /* AP 由启动事件开启；BLE 就绪后投递该事件，不再在开机阶段启动 AP。 */
 
     ESP_ERROR_CHECK(nimble_port_init());
@@ -93,12 +93,14 @@ static void app_init_receiver(void)
     nimble_port_freertos_init(host_task);
 }
 
-/* 发送端角色初始化：Wi-Fi STA 驱动 + 中继消费线程 + UART + BLE 外设广播。 */
+/* 发送端角色初始化：Wi-Fi STA 驱动 + 中继消费线程 + UART + BLE 外设广播。
+ * USB CDC/HID 仅用于 OTA 固件升级通道；HID 消费线程由 transmit_relay_init 启动。 */
 static void app_init_transmitter(void)
 {
     ESP_ERROR_CHECK(transmit_wifi_init());
-    /* 先建立中继消费线程，再开启 UART 和 BLE 生产者。 */
+    /* 先建立中继消费线程（含 HID 消费），再启用 USB 和 UART/BLE 生产者。 */
     ESP_ERROR_CHECK(transmit_relay_init());
+    ESP_ERROR_CHECK(usb_device_init());
     ESP_ERROR_CHECK(transmit_uart_init());
     ESP_ERROR_CHECK(transmit_connect_init());
 }
@@ -122,9 +124,8 @@ void app_main(void)
      * 必须在任何角色专属外设初始化之前完成。 */
     ESP_ERROR_CHECK(role_detect_init());
 
-    system_state_lock();
-    const uint8_t role = system_state_get()->device_role;
-    system_state_unlock();
+    /* 角色仅由 role_detect_init 写入一次，运行期间不变，免锁读取。 */
+    const uint8_t role = system_state_role();
 
     if (role == DEVICE_ROLE_TRANSMITTER) {
         ESP_LOGI(TAG, "Starting as transmitter");
