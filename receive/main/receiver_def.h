@@ -13,7 +13,7 @@
 #define RECEIVER_EVENT_SCAN_BLE 8U // 本机事件：手动唤醒扫描线程，尝试扫描 2500 ms，由扫描线程通过 HID 上报启动状态。
 #define RECEIVER_EVENT_START_BLE_RECEIVE 9U // 本机事件：等待旧 BLE 接收线程停止后重新启动，保留已入队的数据。
 #define RECEIVER_EVENT_SEND_UART_CONFIG 10U // 本机事件：读取最新 CDC 串口参数，通过 BLE 01/07 下发；事件线程等待写入结果，USB 回调不等待。
-#define RECEIVER_EVENT_START_TCP 11U // 本机事件：快照系统状态中的本地端口，在中继事件线程初始化 TCP 服务端监听并启动收发线程；与 UDP 并存。
+#define RECEIVER_EVENT_START_TCP 11U // 本机事件：快照系统状态中的本地端口，在中继事件线程初始化 TCP 服务端监听并启动收发线程；与 START_UDP 按中继模式二选一投递。
 
 // HID 功能码按主功能码及其子功能码连续分组；同值子功能码通过通讯方向区分。
 #define RECEIVER_HID_FUNC_BLE 0x2001 // PC↔设备：BLE 扫描、指定地址连接及结果；数据格式由子功能码定义。

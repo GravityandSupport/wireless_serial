@@ -4,6 +4,7 @@
 #include "freertos/semphr.h"
 #include "esp_err.h"
 #include "host/ble_hs.h"
+#include "nvs.h"
 
 static system_state_t state = {
     .ble_conn_handle = BLE_HS_CONN_HANDLE_NONE,
@@ -14,6 +15,7 @@ static system_state_t state = {
     .local_port = 0,
     .remote_ip = "",
     .remote_port = 0,
+    .relay_mode = RELAY_MODE_TCP,
     /* 与发送端默认 UART 参数一致；后续修改须持状态锁，再按需调用发送函数。 */
     .baud_rate = 115200,
     .data_bits = 8,
@@ -37,6 +39,17 @@ esp_err_t system_state_init(void)
         if (state_mutex == NULL) {
             return ESP_ERR_NO_MEM;
         }
+    }
+
+    /* NVS 句柄已由更早的 nvs_config_init 打开；从持久化配置加载中继模式。
+     * 缺键保留静态默认 RELAY_MODE_TCP；持久化值非法时回落 TCP，
+     * 避免未知值导致 UDP/TCP 两条链路都不启动。 */
+    const esp_err_t result = NVS_CONFIG_READ_NVS(relay_mode, &state.relay_mode, sizeof(state.relay_mode));
+    if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) {
+        return result;
+    }
+    if (state.relay_mode != RELAY_MODE_TCP && state.relay_mode != RELAY_MODE_UDP) {
+        state.relay_mode = RELAY_MODE_TCP;
     }
     return ESP_OK;
 }

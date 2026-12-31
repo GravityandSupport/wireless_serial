@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <cerrno>
 #include <cstring>
-#include <atomic>
 #include <mutex>
 #include <fcntl.h>
 #include <unistd.h>
@@ -220,17 +219,23 @@ static void ble_receive_task(void)
             const uint32_t port = ble_config_read_u32(payload);
             if (port < 1000 || port > 9999) { break; }
             system_state_lock();
-            system_state_get()->remote_port = static_cast<uint16_t>(port);
+            system_state_t *state = system_state_get();
+            state->remote_port = static_cast<uint16_t>(port);
+            // 模式与端口同锁快照；解锁后只投递当前中继模式对应的启动事件。
+            const uint8_t relay_mode = state->relay_mode;
             system_state_unlock();
             // 先发布端口再解锁投递；网络初始化由事件线程执行，不持状态锁等待。
-            if (!data_relay_event_push(RECEIVER_EVENT_START_UDP)) {
-                ESP_LOGW("data_relay", "Failed to enqueue start UDP event");
+            if (relay_mode == RELAY_MODE_UDP) {
+                if (!data_relay_event_push(RECEIVER_EVENT_START_UDP)) {
+                    ESP_LOGW("data_relay", "Failed to enqueue start UDP event");
+                }
+            } else { // 默认 RELAY_MODE_TCP；非法值已在开机加载时回落 TCP
+                if (!data_relay_event_push(RECEIVER_EVENT_START_TCP)) {
+                    ESP_LOGW("data_relay", "Failed to enqueue start TCP event");
+                }
             }
-            // TCP 服务端与 UDP 共用已上报的本地端口，同时投递 TCP 启动事件。
-            if (!data_relay_event_push(RECEIVER_EVENT_START_TCP)) {
-                ESP_LOGW("data_relay", "Failed to enqueue start TCP event");
-            }
-            ESP_LOGI("data_relay", "Received remote UDP port=%lu", (unsigned long)port);
+            ESP_LOGI("data_relay", "Received remote UDP port=%lu relay_mode=%s",
+                     (unsigned long)port, relay_mode == RELAY_MODE_UDP ? "UDP" : "TCP");
             break;
         }
         default:
@@ -433,12 +438,17 @@ extern "C" bool data_relay_cdc_push(uint8_t *data, size_t length)
         return false;
     }
 
-    // 两条链路各自持有独立副本；UDP 保持原有行为，TCP 仅在其已初始化时接收同一份数据。
+    // 按当前中继模式只投递对应链路的发送队列；未启动链路的队列不再积压。
+    // 系统状态锁只保护模式快照，短暂持锁不影响 USB 回调时序。
+    system_state_lock();
+    const uint8_t relay_mode = system_state_get()->relay_mode;
+    system_state_unlock();
     const std::vector<uint8_t> packet(data, data + length);
-    const bool udp_enqueued = cdc_data_queue.push(packet);
-    const bool tcp_enqueued = cdc_tcp_queue.push(packet);
-
-    return udp_enqueued || tcp_enqueued;
+    if (relay_mode == RELAY_MODE_UDP) {
+        return cdc_data_queue.push(packet);
+    }
+    // 默认 RELAY_MODE_TCP；非法值已在开机加载时回落 TCP。
+    return cdc_tcp_queue.push(packet);
 }
 
 static void cdc_receive_task(int sockfd, struct in_addr udp_ip, uint16_t udp_port)

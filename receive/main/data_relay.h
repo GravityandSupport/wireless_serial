@@ -37,8 +37,8 @@ bool data_relay_ble_push(const struct os_mbuf *om);
 bool data_relay_hid_push(const uint8_t *data, size_t length);
 
 // 将一份 CDC 数据复制入队；调用期间 data 必须有效且不可被并发修改。
-// 数据同时投递到 UDP 发送队列；TCP 已初始化时也复制一份到 TCP 发送队列，两条链路独立并存。
-// 返回 true 表示 UDP 队列入队成功；空指针、零长度、队列已满或关闭时返回 false。
+// 按当前中继模式（system_state_t.relay_mode）只投递 UDP 或 TCP 发送队列之一。
+// 对应队列入队成功返回 true；空指针、零长度、队列已满或关闭时返回 false。
 bool data_relay_cdc_push(uint8_t *data, size_t length);
 
 // 将待发给主机的数据复制到 UDP→CDC 队列；普通任务调用，调用期间数据须保持有效且不变。

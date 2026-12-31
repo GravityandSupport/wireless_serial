@@ -25,6 +25,9 @@ typedef struct {
     uint8_t stop_bits;
     uint8_t parity;
 
+    /* 中继链路模式：RELAY_MODE_TCP / RELAY_MODE_UDP（宏在 system_state.h），缺省 TCP。 */
+    uint8_t relay_mode;
+
     ble_addr_t ble_mac; // 上次连接的蓝牙地址
 } nvs_config_t;
 

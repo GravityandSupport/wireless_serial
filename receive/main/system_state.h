@@ -12,6 +12,11 @@
 extern "C" {
 #endif
 
+/* 中继链路模式宏：取值保存于 system_state_t.relay_mode 并持久化到 NVS。
+ * RELAY_MODE_TCP 为 0，未初始化/缺键时自然回落 TCP 模式。 */
+#define RELAY_MODE_TCP 0U
+#define RELAY_MODE_UDP 1U
+
 /* 系统状态类型在此定义，实际对象只在 system_state.c 中以 static 变量保存。
  */
 typedef struct {
@@ -42,6 +47,10 @@ typedef struct {
      * 由通用 BLE 配置的二进制 IP/端口帧赋值，读取/写入时持有系统状态锁。 */
     char remote_ip[16];
     uint16_t remote_port;
+
+    /* 中继链路模式：RELAY_MODE_TCP 或 RELAY_MODE_UDP；决定端口帧触发 UDP/TCP 启动事件
+     * 及 CDC 数据投递的目标队列。开机时从 NVS 加载，缺键回落 RELAY_MODE_TCP；读写持系统状态锁。 */
+    uint8_t relay_mode;
 
     bool dtr_state; /* USB CDC DTR 信号状态，true 表示主机已打开端口。 */
     bool rts_state; /* USB CDC RTS 信号状态，true 表示主机已准备接收数据。 */

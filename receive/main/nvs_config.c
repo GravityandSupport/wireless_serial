@@ -4,6 +4,7 @@
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "receiver_def.h"
+#include "system_state.h"
 
 /* 短键最多 14 字节，长键固定 10 字节，缓冲区还需包含结尾 NUL。 */
 enum { CONFIG_DIRECT_KEY_LIMIT = 15, CONFIG_SHORT_KEY_LENGTH = 10 };
@@ -44,6 +45,7 @@ static const nvs_config_t defaults = {
     .data_bits = 8,
     .stop_bits = BLE_CONFIG_STOP_BITS_1,
     .parity = BLE_CONFIG_PARITY_NONE,
+    .relay_mode = RELAY_MODE_TCP,
 };
 static nvs_config_t config;
 static StaticSemaphore_t config_mutex_buffer;
@@ -87,6 +89,7 @@ esp_err_t nvs_config_init(void)
     LOAD_CONFIG_FIELD(data_bits);
     LOAD_CONFIG_FIELD(stop_bits);
     LOAD_CONFIG_FIELD(parity);
+    LOAD_CONFIG_FIELD(relay_mode);
     LOAD_CONFIG_FIELD(ble_mac);
 #undef LOAD_CONFIG_FIELD
 
